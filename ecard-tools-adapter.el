@@ -95,6 +95,28 @@
 ;; VCard Creation and Copying
 ;; ============================================================================
 
+(defun ecard-tools--non-empty-p (v)
+  "Return t when V is a non-empty value worth storing on a vCard property.
+
+Used to decide whether to attach a property at all when constructing
+or modifying an ecard via the tools-layer adapter.  Centralised so
+all the scalar setters (ORG/TITLE/NOTE/URL/BDAY ...) get the same
+empty-filter treatment as EMAIL/TEL.
+
+Treats:
+
+  * nil as empty;
+  * an empty or all-whitespace string as empty;
+  * a list as empty when *every* element is itself empty (so an
+    ADR value `(\"\" \"\" \"\" \"\" \"\" \"\" \"\")' does not produce
+    a useless property line);
+  * any other value as non-empty (numbers, symbols, structs)."
+  (cond
+   ((null v) nil)
+   ((stringp v) (not (string-match-p "\\`[ \t\n\r]*\\'" v)))
+   ((listp v) (cl-some #'ecard-tools--non-empty-p v))
+   (t t)))
+
 (defun ecard-tools--create-vcard-adapter (&rest args)
   "Create an ecard object with compatibility for ecard-tools-vcard struct.
 ARGS are keyword arguments compatible with the old struct."
@@ -142,20 +164,22 @@ ARGS are keyword arguments compatible with the old struct."
                                       :name "UID"
                                       :value uid))))
 
-        ;; Set ORG if provided
-        (when org
+        ;; H-TOOLS-5: filter empty values uniformly across scalar
+        ;; setters (ORG/TITLE/NOTE), matching the EMAIL/TEL behavior
+        ;; below.  An empty string would otherwise serialise as a
+        ;; conformant-but-meaningless `ORG:' / `TITLE:' / `NOTE:'
+        ;; line that breaks `ecard-tools--is-junk-vcard-p' detection.
+        (when (ecard-tools--non-empty-p org)
           (setf (ecard-org vc) (list (ecard-property
                                       :name "ORG"
                                       :value (if (listp org) org (list org))))))
 
-        ;; Set TITLE if provided
-        (when title
+        (when (ecard-tools--non-empty-p title)
           (setf (ecard-title vc) (list (ecard-property
                                         :name "TITLE"
                                         :value title))))
 
-        ;; Set NOTE if provided
-        (when note
+        (when (ecard-tools--non-empty-p note)
           (setf (ecard-note vc) (list (ecard-property
                                        :name "NOTE"
                                        :value note))))
