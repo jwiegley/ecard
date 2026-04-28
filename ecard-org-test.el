@@ -554,7 +554,9 @@ Org ID uses plain UUID, vCard UID has urn:uuid: prefix, round-trip preserves bot
                                          (should (string= "Team Lead" (ecard-get-property-value vc 'role)))
                                          (should (string= "https://jane.example.com" (ecard-get-property-value vc 'url)))
                                          (should (string= "Met at conference 2024" (ecard-get-property-value vc 'note)))
-                                         (should (string= "1985-03-15" (ecard-get-property-value vc 'bday)))
+                                         ;; H-ORG-9: Org `:BDAY: 1985-03-15' is canonicalized
+                                         ;; to RFC 6350 §4.3.1 form on Org→vCard.
+                                         (should (string= "19850315" (ecard-get-property-value vc 'bday)))
                                          (should (equal '("colleague" "tech" "friend")
                                                         (ecard-get-property-value vc 'categories)))
                                          (should (equal '("Janie" "J")
@@ -1062,8 +1064,8 @@ After H-ORG-14, importing a single-vCard file returns 1, not raising
 
 (ert-deftest ecard-org-test-location-to-geo-with-vcard-marker ()
   "Test LOCATION property converts to GEO with explicit VCARD marker.
-This test case is based on a real-world user issue where entries
-with PHONE and LOCATION properties were not being recognized as contacts."
+After H-ORG-10, bare `lat,lon' is upgraded to a proper `geo:' URI
+so the resulting vCard is RFC 6350 §6.5.2 compliant."
   (ecard-org-test-with-temp-org-buffer
    "* Jonathan Johnson
 :PROPERTIES:
@@ -1078,13 +1080,12 @@ with PHONE and LOCATION properties were not being recognized as contacts."
      (should vc)
      (should (string= "Jonathan Johnson" (ecard-get-property-value vc 'fn)))
      (should (string= "555-123-4567" (ecard-get-property-value vc 'tel)))
-     (should (string= "12.345678,-98.765432" (ecard-get-property-value vc 'geo))))))
+     (should (string= "geo:12.345678,-98.765432"
+                      (ecard-get-property-value vc 'geo))))))
 
 (ert-deftest ecard-org-test-location-to-geo-auto-detect ()
   "Test LOCATION property converts to GEO with auto-detection enabled.
-Verifies that entries with contact-like properties (PHONE, LOCATION)
-are recognized even without explicit VCARD marker when auto-detection
-is enabled."
+After H-ORG-10, bare `lat,lon' is upgraded to a proper `geo:' URI."
   (let ((ecard-org-require-ecard-property nil))
     (ecard-org-test-with-temp-org-buffer
      "* Jonathan Johnson
@@ -1099,7 +1100,8 @@ is enabled."
        (should vc)
        (should (string= "Jonathan Johnson" (ecard-get-property-value vc 'fn)))
        (should (string= "555-123-4567" (ecard-get-property-value vc 'tel)))
-       (should (string= "12.345678,-98.765432" (ecard-get-property-value vc 'geo)))))))
+       (should (string= "geo:12.345678,-98.765432"
+                        (ecard-get-property-value vc 'geo)))))))
 
 (ert-deftest ecard-org-test-location-to-geo-requires-vcard-marker ()
   "Test that LOCATION property is NOT converted without VCARD marker by default.
@@ -1184,10 +1186,10 @@ contact-like properties."
        (should (ecard-get-property-value (nth 0 vcards) 'geo))
        (should (ecard-get-property-value (nth 1 vcards) 'geo))
        (should (ecard-get-property-value (nth 2 vcards) 'geo))
-       ;; Verify specific values
-       (should (string= "10.0,20.0" (ecard-get-property-value (nth 0 vcards) 'geo)))
-       (should (string= "30.0,40.0" (ecard-get-property-value (nth 1 vcards) 'geo)))
-       (should (string= "50.0,60.0" (ecard-get-property-value (nth 2 vcards) 'geo)))))))
+       ;; Verify specific values; bare lat,lon is upgraded to geo: URIs.
+       (should (string= "geo:10.0,20.0" (ecard-get-property-value (nth 0 vcards) 'geo)))
+       (should (string= "geo:30.0,40.0" (ecard-get-property-value (nth 1 vcards) 'geo)))
+       (should (string= "geo:50.0,60.0" (ecard-get-property-value (nth 2 vcards) 'geo)))))))
 
 ;;; Legacy vCard format tests
 
@@ -1320,7 +1322,9 @@ END:VCARD"))
         (should (string-match-p ":TITLE: Software Engineer" org-entry))
         (should (string-match-p ":URL: https://bob.example.com" org-entry))
         (should (string-match-p ":NOTE: Testing vCard 4.0 import" org-entry))
-        (should (string-match-p ":BDAY: 19900101" org-entry))
+        ;; H-ORG-9: vCard `BDAY:19900101' presents as friendly
+        ;; ISO `1990-01-01' in the Org entry for human editing.
+        (should (string-match-p ":BDAY: 1990-01-01" org-entry))
 
         ;; Test round-trip
         (erase-buffer)
