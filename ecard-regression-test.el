@@ -131,22 +131,24 @@ END:VCARD")
 
 (ert-deftest ecard-bug-3-param-colon ()
   "Test parameter value containing colon.
-This test currently FAILS - demonstrates regex capture issue.
 
-Parameter values can contain colons (e.g., time ranges).
-Example: X-AVAILABLE=09:00-17:00"
+RFC 6350 §3.3 ABNF disallows `:' inside an unquoted parameter value
+(the SAFE-CHAR production excludes it); to embed a colon the value
+must be double-quoted.  H-CORE-4 in REVIEW-FINDINGS.md restored the
+RFC-strict separator search after a heuristic version of this
+function silently mis-routed conformant input (e.g. `tel:', `urn:').
+The test now exercises the correct quoted-value form."
   (let* ((input "BEGIN:VCARD
 VERSION:4.0
 FN:Test
-TEL;X-AVAILABLE=09:00-17:00:+1-555-1234
+TEL;X-AVAILABLE=\"09:00-17:00\":+1-555-1234
 END:VCARD")
          (card (ecard-parse input))
          (tel-prop (car (ecard-tel card)))
          (params (when tel-prop (ecard-property-parameters tel-prop))))
-    ;; Should have X-AVAILABLE=09:00-17:00 parameter
     (should params)
-    (should (equal (cdr (assoc "X-AVAILABLE" params)) "09:00-17:00"))  ; ← FAILS
-    (should (equal (ecard-property-value tel-prop) "+1-555-1234"))))   ; ← FAILS
+    (should (equal (cdr (assoc "X-AVAILABLE" params)) "09:00-17:00"))
+    (should (equal (ecard-property-value tel-prop) "+1-555-1234"))))
 
 (ert-deftest ecard-bug-3-param-uri ()
   "Test parameter with URI value containing colons."

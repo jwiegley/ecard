@@ -43,7 +43,6 @@
 ;;; Code:
 
 (require 'cl-lib)
-(require 'eieio)
 
 ;;; Custom group
 
@@ -86,7 +85,20 @@ Accepts keyword arguments :group, :name, :parameters, :value for compatibility."
 ;; Expected improvements: 2-3x faster instantiation, 2-5x faster slot access, 20-40% memory reduction
 ;; All 36 vCard 4.0 properties stored as lists of ecard-property structs
 (cl-defstruct (ecard
-               (:constructor ecard--create-internal)
+               ;; Keyword constructor: callers pass slot keywords (`:fn',
+               ;; `:email', ...) and the constructor wires them into the
+               ;; right slots.  The previous default positional constructor
+               ;; meant `(apply #'ecard--create-internal '(:fn ... :email ...))'
+               ;; assigned `:fn' to slot `version', `(...)' to `source',
+               ;; `:email' to `kind', and so on -- a silent corruption
+               ;; (H-CORE-8 in REVIEW-FINDINGS.md).
+               (:constructor ecard--create-internal
+                             (&key version source kind xml fn n nickname
+                                   photo bday anniversary gender adr tel
+                                   email impp lang geo tz title role logo
+                                   org member related categories note
+                                   prodid rev sound uid clientpidmap url
+                                   key fburl caladruri caluri extended))
                (:copier nil)
                (:predicate ecard-p))
   "Represents a complete vCard 4.0 object with all RFC 6350 section 6 properties.
@@ -326,90 +338,97 @@ fired the unfolder across blank lines)."
     (split-string unfolded "\r\n\\|\n\\|\r" t)))
 
 (defun ecard--unescape-value (value)
-  "Unescape vCard VALUE according to RFC 6350.
-Handles \\n and \\N (newline), \\\\ (backslash), \\, (comma), \\; (semicolon).
-RFC 6350 Section 3.4 allows both lowercase and uppercase N for newlines."
-  (let ((result "")
+  "Unescape vCard VALUE per RFC 6350 §3.4.
+
+Recognized escapes are `\\\\', `\\,', `\\;', `\\n', and `\\N' (the
+RFC accepts upper- or lower-case N for the newline production).  An
+unrecognized escape `\\X' is preserved *as-is* with the backslash
+intact: dropping the backslash silently turned `C:\\Users\\foo' into
+`C:Usersfoo' on round-trip.
+
+Walks VALUE once and accumulates characters into a list, joining at
+the end; the previous implementation used `concat'-in-loop, which is
+O(n^2) and pathologically slow on large NOTE / PHOTO data URIs."
+  (let ((parts nil)
         (i 0)
         (len (length value)))
     (while (< i len)
       (let ((char (aref value i)))
-        (if (and (= char ?\\) (< (1+ i) len))
-            (let ((next (aref value (1+ i))))
-              (setq result (concat result
-                                   (pcase next
-                                     (?n "\n")
-                                     (?N "\n")  ; RFC 6350 allows capital N
-                                     (?\\ "\\")
-                                     (?, ",")
-                                     (?\; ";")
-                                     (_ (string next)))))
-              (setq i (+ i 2)))
-          (setq result (concat result (string char)))
-          (setq i (1+ i)))))
-    result))
+        (cond
+         ((and (= char ?\\) (< (1+ i) len))
+          (let ((next (aref value (1+ i))))
+            (push (pcase next
+                    (?n "\n")
+                    (?N "\n")
+                    (?\\ "\\")
+                    (?, ",")
+                    (?\; ";")
+                    (_ (concat "\\" (string next))))
+                  parts))
+          (setq i (+ i 2)))
+         (t
+          (push (string char) parts)
+          (setq i (1+ i))))))
+    (apply #'concat (nreverse parts))))
 
 (defun ecard--split-text-list (value-string)
-  "Split text-list VALUE-STRING on unescaped commas.
-Returns list of unescaped component values.
-Used for CATEGORIES and NICKNAME properties."
+  "Split a text-list VALUE-STRING on unescaped commas.
+Returns the list of unescaped component values.
+
+Per RFC 6350 §3.4 the empty string IS a valid text-list component:
+`CATEGORIES:foo,' has two components (`foo' and the empty string),
+and `CATEGORIES:foo,,bar' has three.  The previous implementation
+guarded the trailing push with `(when (> (length current) 0) ...)',
+which silently dropped these empty components and disagreed with
+`ecard--split-on-unescaped-semicolon', which always pushes the
+final component."
   (let ((result nil)
-        (current "")
+        (parts nil)
         (i 0)
         (len (length value-string)))
     (while (< i len)
       (let ((char (aref value-string i)))
         (cond
-         ;; Escaped character
          ((and (= char ?\\) (< (1+ i) len))
-          (setq current (concat current (substring value-string i (+ i 2))))
+          (push (substring value-string i (+ i 2)) parts)
           (setq i (+ i 2)))
-         ;; Unescaped comma - split here
          ((= char ?,)
-          (push (ecard--unescape-value current) result)
-          (setq current "")
+          (push (ecard--unescape-value (apply #'concat (nreverse parts))) result)
+          (setq parts nil)
           (setq i (1+ i)))
-         ;; Regular character
          (t
-          (setq current (concat current (string char)))
+          (push (string char) parts)
           (setq i (1+ i))))))
-    ;; Add final component
-    (when (> (length current) 0)
-      (push (ecard--unescape-value current) result))
+    (push (ecard--unescape-value (apply #'concat (nreverse parts))) result)
     (nreverse result)))
 
 (defun ecard--split-on-unescaped-semicolon (value-string)
-  "Split VALUE-STRING on unescaped semicolons, preserving escape sequences.
-Returns list of unescaped component values.
-Used for structured properties like N, ADR, ORG, GENDER."
+  "Split VALUE-STRING on unescaped semicolons.
+Returns the list of unescaped component values, with empty trailing
+components preserved.  Used for structured properties (N, ADR, ORG,
+GENDER, CLIENTPIDMAP).
+
+Implementation matches `ecard--split-text-list' (one canonical
+state machine) so the two splitters agree on edge cases instead of
+the previous accidental divergence."
   (let ((result nil)
-        (current "")
+        (parts nil)
         (i 0)
-        (len (length value-string))
-        (escaped nil))  ; Is the NEXT character escaped?
+        (len (length value-string)))
     (while (< i len)
       (let ((char (aref value-string i)))
         (cond
-         ;; Previous char was backslash, so this char is escaped
-         (escaped
-          (setq current (concat current "\\" (char-to-string char)))
-          (setq escaped nil)
+         ((and (= char ?\\) (< (1+ i) len))
+          (push (substring value-string i (+ i 2)) parts)
+          (setq i (+ i 2)))
+         ((= char ?\;)
+          (push (ecard--unescape-value (apply #'concat (nreverse parts))) result)
+          (setq parts nil)
           (setq i (1+ i)))
-         ;; This is a backslash - next char will be escaped
-         ((eq char ?\\)
-          (setq escaped t)
-          (setq i (1+ i)))
-         ;; Unescaped semicolon - split here
-         ((eq char ?\;)
-          (push (ecard--unescape-value current) result)
-          (setq current "")
-          (setq i (1+ i)))
-         ;; Regular character
          (t
-          (setq current (concat current (char-to-string char)))
+          (push (string char) parts)
           (setq i (1+ i))))))
-    ;; Add final component
-    (push (ecard--unescape-value current) result)
+    (push (ecard--unescape-value (apply #'concat (nreverse parts))) result)
     (nreverse result)))
 
 (defconst ecard--property-value-types
@@ -616,91 +635,44 @@ Returns string like \"PARAM1=val1;PARAM2=val2\" or empty string."
                ";")))
 
 (defun ecard--find-value-separator (str)
-  "Find position of value separator colon in STR.
+  "Find the position of the value separator colon in STR.
 Returns the index of the colon, or nil if not found.
-Handles both RFC-compliant and lenient parsing:
-- Colons inside quoted strings are ignored
-- For malformed params like X-AVAILABLE=09:00-17:00, finds the last colon
-- For values with colons like urn:uuid:foo, finds the first colon after params
 
-Strategy: Collect all unquoted colon positions, then determine which is the separator.
-For parameter values with colons (malformed), the separator is after all param colons."
+RFC 6350 §3.3 ABNF is unambiguous: the separator is the first
+unquoted colon after the property name (parameter values are either
+unquoted -- where they may contain `;:,' is forbidden -- or
+double-quoted, where any of those characters are allowed).  The
+previous heuristic that scored gaps between colons and sniffed for
+URI-shaped values broke as soon as someone wrote a literal `tel:',
+`urn:', or any custom scheme inside a parameter, and it picked the
+wrong colon for `TYPE=spouse:urn:uuid:foo' under perfectly conformant
+input.  Walking once and returning the first unquoted colon matches
+the RFC and removes the heuristic surface entirely."
   (let ((i 0)
         (len (length str))
         (in-quotes nil)
-        (colon-positions nil)
-        (last-equals -1))
-
-    ;; First pass: collect all unquoted colon positions and track last equals
-    (while (< i len)
+        (result nil))
+    (while (and (not result) (< i len))
       (let ((char (aref str i)))
         (cond
          ((eq char ?\")
           (setq in-quotes (not in-quotes)))
-         ((and (eq char ?=) (not in-quotes))
-          (setq last-equals i))
          ((and (eq char ?:) (not in-quotes))
-          (push i colon-positions))))
+          (setq result i))))
       (setq i (1+ i)))
-
-    (setq colon-positions (nreverse colon-positions))
-
-    ;; If no colons found, return nil
-    (if (null colon-positions)
-        nil
-      ;; Strategy: Determine if we have evenly-spaced colons (malformed param value)
-      ;; or a clear separator pattern (normal case with URI value)
-      ;; Malformed: X-AVAILABLE=09:00-17:00 has ALL gaps small (< 10 chars)
-      ;; Normal: TYPE=spouse:urn:uuid:foo has large gap before first colon
-      (let ((result nil))
-        (if (< last-equals 0)
-            ;; No equals sign - use first colon
-            (setq result (car colon-positions))
-          ;; Check if we have multiple colons after the equals sign
-          (let ((colons-after-equals (seq-filter (lambda (pos) (> pos last-equals))
-                                                 colon-positions)))
-            (if (< (length colons-after-equals) 2)
-                ;; Only one colon after equals - use it
-                (setq result (car colons-after-equals))
-              ;; Multiple colons - check if they're all closely spaced (malformed)
-              ;; or if there's a clear separator (normal)
-              (let* ((gaps nil)
-                     (prev last-equals))
-                ;; Calculate gaps between consecutive colons
-                (dolist (colon-pos colons-after-equals)
-                  (push (- colon-pos prev) gaps)
-                  (setq prev colon-pos))
-                (setq gaps (nreverse gaps))
-                ;; If first gap is notably larger than average of remaining gaps,
-                ;; it's a normal separator (use first colon)
-                ;; Otherwise, malformed parameter value (use last colon)
-                (let* ((first-gap (car gaps))
-                       (remaining-gaps (cdr gaps))
-                       (avg-remaining (if remaining-gaps
-                                          (/ (apply #'+ remaining-gaps)
-                                             (float (length remaining-gaps)))
-                                        0)))
-                  ;; Check if value after first colon looks like a URI
-                  (let ((first-colon (car colons-after-equals))
-                        (after-first (substring str (1+ (car colons-after-equals)))))
-                    (if (string-match-p "^\\(https?\\|urn\\|ftp\\|file\\):" after-first)
-                        ;; Value starts with URI scheme - use first colon
-                        (setq result first-colon)
-                      ;; Not a URI - use gap analysis
-                      (if (> first-gap (* 1.5 avg-remaining))
-                          ;; First gap is significantly larger - normal case
-                          (setq result (car colons-after-equals))
-                        ;; Gaps are similar - malformed case
-                        (setq result (car (last colons-after-equals)))))))))))
-        ;; Fallback: if still no result, use first colon
-        (or result (car colon-positions))))))
+    result))
 
 (defun ecard--parse-property-line (line)
   "Parse a single vCard property LINE.
-Returns a plist (:group GROUP :name NAME :parameters PARAMS :value VALUE)."
-  ;; First, extract optional group and property name using simple regex
-  ;; Pattern: optional group (alphanumeric, underscore, hyphen), then property name (until ; or :)
-  (unless (string-match "^\\(?:\\([a-zA-Z0-9_-]+\\)\\.\\)?\\([^;:]+\\)\\(.*\\)$" line)
+Returns a plist (:group GROUP :name NAME :parameters PARAMS :value VALUE).
+
+The leading `group' (RFC 6350 §3.3 ABNF: `1*(ALPHA / DIGIT / \"-\")')
+permits only letters, digits, and hyphen -- not underscore.  An
+underscore must therefore be part of the property name itself, so
+the parser recognises only `[a-zA-Z0-9-]+' as the optional group
+prefix; this matches the spec and prevents `foo_bar.TEL' from being
+misclassified as group `foo_bar' with property `TEL'."
+  (unless (string-match "^\\(?:\\([a-zA-Z0-9-]+\\)\\.\\)?\\([^;:]+\\)\\(.*\\)$" line)
     (signal 'ecard-parse-error (list "Invalid property line" line)))
 
   (let* ((group (when-let ((g (match-string 1 line))) (downcase g)))  ; RFC 6350: groups are case-insensitive
@@ -974,7 +946,14 @@ DoS Protection:
 
     (dolist (line lines)
       (cond
-       ((string-match-p "^BEGIN:VCARD" line)
+       ;; H-CORE-6 / H-CORE-7: property names are case-insensitive per
+       ;; RFC 6350 §3.3, and BEGIN/END must be anchored at end-of-line
+       ;; so `BEGIN:VCARDxxx' (or trailing junk) is rejected as garbage
+       ;; rather than silently treated as a delimiter.  Trailing
+       ;; whitespace from broken serializers (BlackBerry exports) is
+       ;; tolerated.
+       ((let ((case-fold-search t))
+          (string-match-p "\\`BEGIN:VCARD[ \t\r]*\\'" line))
         (when in-ecard
           (signal 'ecard-parse-error '("Nested BEGIN:VCARD not allowed")))
         (setq in-ecard t)
@@ -982,11 +961,11 @@ DoS Protection:
         (setq property-count 0)
         (setq first-property-seen nil))
 
-       ((string-match-p "^END:VCARD" line)
+       ((let ((case-fold-search t))
+          (string-match-p "\\`END:VCARD[ \t\r]*\\'" line))
         (unless in-ecard
           (signal 'ecard-parse-error '("END:VCARD without BEGIN:VCARD")))
         (setq in-ecard nil)
-        ;; Validate and add completed vCard
         (ecard--validate-ecard current-vc)
         (push current-vc vcards)
         (setq current-vc nil))
@@ -1018,10 +997,11 @@ DoS Protection:
                           (list (format "Property value too long (%d chars, max %d allowed for DoS protection)"
                                         value-length max-value-length)))))
 
-              ;; Validate VERSION is the first property after BEGIN
+              ;; Validate VERSION is the first property after BEGIN.
+              ;; Property names are case-insensitive per RFC 6350 §3.3.
               (unless first-property-seen
                 (setq first-property-seen t)
-                (unless (string= prop-name "VERSION")
+                (unless (and prop-name (string= (upcase prop-name) "VERSION"))
                   (signal 'ecard-validation-error
                           (list (format "VERSION must be the first property after BEGIN:VCARD, got %s"
                                         prop-name)))))
