@@ -577,6 +577,181 @@ log line with the offending entry."
         (should (string-match-p "403" text))))
     (kill-buffer ecard-sync--error-log-buffer-name)))
 
+;;; H-SYNC-7: ID rewrite consent
+
+(ert-deftest ecard-sync-test-ask-id-rewrite-respects-disabled-confirm ()
+  "H-SYNC-7: when `ecard-sync-confirm-id-rewrite' is nil, the helper
+returns t without prompting.  This preserves the legacy silent-
+overwrite behavior for callers who explicitly opt out (e.g. an
+import-from-fresh-server flow where the local IDs have not been
+referenced anywhere external)."
+  (let ((ecard-sync-confirm-id-rewrite nil))
+    ;; A predicate that would error if `yes-or-no-p' were actually
+    ;; invoked guarantees that the path takes the no-prompt branch.
+    (cl-letf (((symbol-function 'yes-or-no-p)
+               (lambda (&rest _) (error "must not prompt"))))
+      (should (ecard-sync--ask-id-rewrite "old-uid" "new-uid" "Jane Doe")))))
+
+(ert-deftest ecard-sync-test-ask-id-rewrite-prompts-when-confirm-on ()
+  "H-SYNC-7: when `ecard-sync-confirm-id-rewrite' is non-nil
+(default), the helper prompts via `yes-or-no-p'.  Decline => nil,
+accept => t."
+  (let ((ecard-sync-confirm-id-rewrite t))
+    (cl-letf (((symbol-function 'yes-or-no-p)
+               (lambda (&rest _) nil)))
+      (should-not (ecard-sync--ask-id-rewrite "old-uid" "new-uid" "Jane Doe")))
+    (cl-letf (((symbol-function 'yes-or-no-p)
+               (lambda (&rest _) t)))
+      (should (ecard-sync--ask-id-rewrite "old-uid" "new-uid" "Jane Doe")))))
+
+(ert-deftest ecard-sync-test-ask-id-rewrite-prompt-mentions-context ()
+  "H-SYNC-7: the confirmation prompt must include the contact's FN,
+the old ID, and the new ID so the user can decide based on the real
+data rather than blindly accepting."
+  (let ((seen-prompt nil)
+        (ecard-sync-confirm-id-rewrite t))
+    (cl-letf (((symbol-function 'yes-or-no-p)
+               (lambda (prompt) (setq seen-prompt prompt) nil)))
+      (ecard-sync--ask-id-rewrite "old-uid-A" "new-uid-B" "Jane Doe"))
+    (should (string-match-p "Jane Doe" seen-prompt))
+    (should (string-match-p "old-uid-A" seen-prompt))
+    (should (string-match-p "new-uid-B" seen-prompt))))
+
+;;; H-SYNC-8: buffer mutation only after PUT succeeds
+
+(ert-deftest ecard-sync-test-do-entry-leaves-buffer-untouched-on-put-failure ()
+  "H-SYNC-8: when the CardDAV PUT fails (auth error, 412, network
+glitch), the org headline must NOT have its `:ID:' rewritten or its
+`:SYNCED:' stamp advanced.  Otherwise the next sync sees a stale
+SYNCED that is newer than the server REV, flips to `prefer-local',
+and re-overwrites the server with the local stub."
+  (with-current-buffer (generate-new-buffer "*ecard-sync-test-h8*")
+    (org-mode)
+    (insert "* Jane Doe   :CONTACT:\n")
+    (insert ":PROPERTIES:\n:ID: original-id\n:EMAIL: jd@example.com\n:END:\n")
+    (goto-char (point-min))
+    (search-forward "Jane Doe")
+    (let ((ecard-sync-server '(:url "https://test.invalid"
+                                    :username "u" :password "p"))
+          (ecard-sync--addressbook-cache 'cached-stub)
+          (ecard-sync--resource-cache nil)
+          (original-id (org-entry-get (point) "ID"))
+          (original-synced (org-entry-get (point) "SYNCED")))
+      ;; Replace network stack with a deterministic failure.
+      (cl-letf
+          (((symbol-function 'ecard-sync--get-addressbook)
+            (lambda () 'mock-ab))
+           ((symbol-function 'ecard-sync--find-resource-by-uid)
+            (lambda (_ab _uid) nil))
+           ((symbol-function 'ecard-sync--find-resource-by-fn)
+            (lambda (_ab _fn) nil))
+           ((symbol-function 'ecard-carddav-put-ecard)
+            (lambda (&rest _)
+              (signal 'ecard-carddav-http-error
+                      (list "Auth failed" 401 "https://test.invalid")))))
+        (should-error (ecard-sync--do-entry)
+                      :type 'ecard-carddav-http-error))
+      ;; The headline must not have been touched.
+      (should (equal (org-entry-get (point) "ID") original-id))
+      (should (equal (org-entry-get (point) "SYNCED") original-synced)))
+    (kill-buffer)))
+
+(ert-deftest ecard-sync-test-do-entry-preserves-old-id-on-rewrite ()
+  "H-SYNC-7: when the user accepts a UID rewrite, the prior org
+`:ID:' must be saved into `:OLD_ID:' so external references that
+addressed the heading by its old value can still locate it."
+  (with-current-buffer (generate-new-buffer "*ecard-sync-test-h7*")
+    (org-mode)
+    (insert "* Jane Doe   :CONTACT:\n")
+    (insert ":PROPERTIES:\n:ID: old-local-id\n:EMAIL: jd@example.com\n:END:\n")
+    (goto-char (point-min))
+    (search-forward "Jane Doe")
+    (let* ((mock-resource (ecard-carddav-resource
+                           :url "https://t.invalid/v.vcf"
+                           :path "v.vcf"
+                           :etag "abc"
+                           :line-endings 'crlf))
+           (mock-server-vc (ecard-create
+                            :fn "Jane Doe"
+                            :email "jd@example.com"
+                            :uid "server-id-99"
+                            :rev "20250101T000000Z"))
+           (mock-match (cons mock-resource mock-server-vc))
+           (put-result (ecard-carddav-resource
+                        :url "https://t.invalid/v.vcf"
+                        :path "v.vcf"
+                        :etag "def"
+                        :ecard mock-server-vc
+                        :line-endings 'crlf))
+           (ecard-sync-confirm-id-rewrite t)
+           (ecard-sync--addressbook-cache 'mock-ab)
+           (ecard-sync--resource-cache nil))
+      (cl-letf
+          (((symbol-function 'ecard-sync--get-addressbook) (lambda () 'mock-ab))
+           ((symbol-function 'ecard-sync--find-resource-by-uid)
+            (lambda (_ab _uid) nil))
+           ((symbol-function 'ecard-sync--find-resource-by-fn)
+            (lambda (_ab _fn) mock-match))
+           ((symbol-function 'yes-or-no-p) (lambda (&rest _) t))
+           ((symbol-function 'ecard-carddav-put-ecard)
+            (lambda (&rest _) put-result)))
+        (ecard-sync--do-entry))
+      ;; ID rewritten, but OLD_ID preserves the prior value.
+      (should (equal (org-entry-get (point) "ID") "server-id-99"))
+      (should (equal (org-entry-get (point) "OLD_ID") "old-local-id")))
+    (kill-buffer)))
+
+(ert-deftest ecard-sync-test-do-entry-decline-rewrite-keeps-id ()
+  "H-SYNC-7: when the user declines a proposed UID rewrite, the
+local `:ID:' must NOT be touched and the heading must be PUT under
+its existing UID rather than the server's."
+  (with-current-buffer (generate-new-buffer "*ecard-sync-test-decline*")
+    (org-mode)
+    (insert "* Jane Doe   :CONTACT:\n")
+    (insert ":PROPERTIES:\n:ID: keep-this-id\n:EMAIL: jd@example.com\n:END:\n")
+    (goto-char (point-min))
+    (search-forward "Jane Doe")
+    (let* ((mock-resource (ecard-carddav-resource
+                           :url "https://t.invalid/v.vcf"
+                           :path "v.vcf"
+                           :etag "abc"
+                           :line-endings 'crlf))
+           (mock-server-vc (ecard-create
+                            :fn "Jane Doe"
+                            :email "jd@example.com"
+                            :uid "different-server-id"
+                            :rev "20250101T000000Z"))
+           (mock-match (cons mock-resource mock-server-vc))
+           (put-result (ecard-carddav-resource
+                        :url "https://t.invalid/keep-this-id.vcf"
+                        :path "keep-this-id.vcf"
+                        :etag "new"
+                        :ecard (ecard-create :fn "Jane Doe"
+                                             :email "jd@example.com"
+                                             :uid "keep-this-id"
+                                             :rev "20260101T000000Z")
+                        :line-endings 'crlf))
+           (put-uid-seen nil)
+           (ecard-sync-confirm-id-rewrite t)
+           (ecard-sync--addressbook-cache 'mock-ab)
+           (ecard-sync--resource-cache nil))
+      (cl-letf
+          (((symbol-function 'ecard-sync--get-addressbook) (lambda () 'mock-ab))
+           ((symbol-function 'ecard-sync--find-resource-by-uid)
+            (lambda (_ab _uid) nil))
+           ((symbol-function 'ecard-sync--find-resource-by-fn)
+            (lambda (_ab _fn) mock-match))
+           ((symbol-function 'yes-or-no-p) (lambda (&rest _) nil))
+           ((symbol-function 'ecard-carddav-put-ecard)
+            (lambda (_ab _path vc &rest _)
+              (setq put-uid-seen (ecard-get-property-value vc 'uid))
+              put-result)))
+        (ecard-sync--do-entry))
+      (should (equal (org-entry-get (point) "ID") "keep-this-id"))
+      (should (null (org-entry-get (point) "OLD_ID")))
+      (should (equal put-uid-seen "keep-this-id")))
+    (kill-buffer)))
+
 ;;; H-SYNC-1: scoped advice tests
 
 (ert-deftest ecard-sync-test-advice-not-installed-at-load ()

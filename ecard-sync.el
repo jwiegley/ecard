@@ -873,10 +873,50 @@ cost per heading."
   (ecard-sync--with-url-fix
    (ecard-sync--do-entry)))
 
+(defcustom ecard-sync-confirm-id-rewrite t
+  "When non-nil, prompt before adopting a server UID over the org `:ID:'.
+H-SYNC-7: when an org headline's `:ID:' lookup misses on the server
+and an FN-only search finds a match, the original implementation
+silently overwrote the local `:ID:' with the server's UID.  org-roam
+links, archive references, and any external system that addressed
+the heading by its old ID broke without warning.  When this option
+is non-nil (the default), the user is asked before the rewrite, and
+the old ID is preserved in the new `:OLD_ID:' property so it can be
+recovered if external links break.
+
+Set to nil to restore the silent overwrite behavior, e.g. for a
+fresh import where the IDs were never referenced anywhere external."
+  :type 'boolean
+  :group 'ecard-sync)
+
+(defun ecard-sync--ask-id-rewrite (old-id new-id local-fn)
+  "Prompt the user before replacing OLD-ID with NEW-ID for LOCAL-FN.
+Returns non-nil when the rewrite is approved.  When
+`ecard-sync-confirm-id-rewrite' is nil the rewrite is approved
+without prompting (the legacy behavior).  Otherwise the user sees a
+yes-or-no question naming the contact, the old ID, and the proposed
+new ID.
+
+H-SYNC-7: a UID rewrite is destructive to anything that addressed
+the heading externally; require explicit consent."
+  (or (not ecard-sync-confirm-id-rewrite)
+      (yes-or-no-p
+       (format "Adopt server UID %s for \"%s\" (replaces old :ID: %s)? "
+               new-id local-fn old-id))))
+
 (defun ecard-sync--do-entry ()
   "Internal worker for `ecard-sync-entry'.
 Performs the same work but assumes the multibyte-request advice has
-already been installed by the caller (via `ecard-sync--with-url-fix')."
+already been installed by the caller (via `ecard-sync--with-url-fix').
+
+H-SYNC-8: buffer mutations are deferred until AFTER the server PUT
+succeeds.  The original implementation set the org `:ID:'
+property, called `ecard-sync-ecard-to-org', and stamped `:SYNCED:'
+*before* checking whether the PUT failed -- so a 412/4xx/5xx left
+the headline marked as if the sync had succeeded, and the next sync
+compared a stale local REV against a newer-looking SYNCED stamp,
+flipped to `prefer-local', and re-overwrote the server with the
+local stub.  Failures now leave the org buffer untouched."
   (save-excursion
     (org-back-to-heading t)
     (let* ((addressbook (ecard-sync--get-addressbook))
@@ -888,6 +928,7 @@ already been installed by the caller (via `ecard-sync--with-url-fix')."
            (server-resource nil)
            (uid nil)
            (update-org-id nil)
+           (preserve-old-id nil)
            (action nil))
 
       (cond
@@ -900,15 +941,31 @@ already been installed by the caller (via `ecard-sync--with-url-fix')."
                 (setq server-resource (car match))
                 (setq server-vc (cdr match))
                 (setq action "merged with server"))
-            ;; Not found by ID - search by FN
+            ;; Not found by ID - search by FN.  H-SYNC-7: a single FN
+            ;; match adopts the server's UID and rewrites our :ID: --
+            ;; that is destructive to any external reference (org-roam,
+            ;; archive links, ...) and must require explicit consent.
             (let ((match (ecard-sync--find-resource-by-fn addressbook local-fn)))
               (if match
-                  (progn
-                    (setq server-resource (car match))
-                    (setq server-vc (cdr match))
-                    (setq uid (ecard-get-property-value server-vc 'uid))
-                    (setq update-org-id t)
-                    (setq action "found on server by name, adopted server UID"))
+                  (let* ((cand-vc (cdr match))
+                         (cand-uid (ecard-get-property-value cand-vc 'uid)))
+                    (if (ecard-sync--ask-id-rewrite org-id cand-uid local-fn)
+                        (progn
+                          (setq server-resource (car match))
+                          (setq server-vc cand-vc)
+                          (setq uid cand-uid)
+                          (setq update-org-id t)
+                          (setq preserve-old-id org-id)
+                          (setq action
+                                (format
+                                 "found on server by name, adopted server UID (preserved :OLD_ID: %s)"
+                                 org-id)))
+                      ;; User declined: fall back to creating a new
+                      ;; vCard under the local :ID:.  This is the
+                      ;; safer default if the heading turns out to
+                      ;; be a homonym.
+                      (setq action
+                            "user declined UID rewrite, creating new vCard with org :ID:")))
                 (setq action "created on server with org ID"))))))
 
        ;; Case 2: No org ID - search by FN or generate new
@@ -949,13 +1006,12 @@ already been installed by the caller (via `ecard-sync--with-url-fix')."
         ;; Ensure UID is set
         (ecard-set-property final-vc 'uid uid)
 
-        ;; Upload to server.  Pass the cached ETag so the server can
-        ;; reject our PUT with 412 if another client wrote since we
-        ;; fetched, and so create-PUTs carry If-None-Match: * inside
-        ;; ecard-carddav-put-ecard.  Replace the cached resource with
-        ;; the fresh one returned by the PUT so subsequent loop
-        ;; iterations see an up-to-date ETag (otherwise the next PUT
-        ;; in this session would be issued with a stale ETag and 412).
+        ;; H-SYNC-8: PUT BEFORE any buffer mutation.  Capture the new
+        ;; resource (which carries the server-rewritten ETag and may
+        ;; carry a server-rewritten UID) and only then write back to
+        ;; the org buffer.  The `let*' binding is intentionally
+        ;; sequential so a failure in `ecard-carddav-put-ecard' raises
+        ;; before we touch a single org property.
         (let* ((path (if server-resource
                          (oref server-resource url)
                        (concat (url-hexify-string uid) ".vcf")))
@@ -964,18 +1020,53 @@ already been installed by the caller (via `ecard-sync--with-url-fix')."
                      'crlf))
                (etag (and server-resource (oref server-resource etag)))
                (new-resource
-                (ecard-carddav-put-ecard addressbook path final-vc etag le)))
-          (ecard-sync--replace-cached-resource server-resource new-resource))
+                (ecard-carddav-put-ecard addressbook path final-vc etag le))
+               (server-uid-after-put
+                (and (ecard-carddav-resource-p new-resource)
+                     (let ((vc (oref new-resource ecard)))
+                       (and vc (ecard-get-property-value vc 'uid)))))
+               ;; If the server normalized the UID on PUT (e.g. added
+               ;; a `urn:uuid:' prefix or changed casing), the org
+               ;; entry must adopt that normalized form rather than
+               ;; the value we sent up; otherwise the next sync's
+               ;; UID-based lookup would miss.
+               (final-uid (or server-uid-after-put uid))
+               ;; Server's REV from the PUT response is what other
+               ;; clients will compare against.  Prefer it over our
+               ;; locally-stamped value when present so that mirroring
+               ;; clients see a consistent fingerprint.
+               (final-rev (or (and (ecard-carddav-resource-p new-resource)
+                                   (let ((vc (oref new-resource ecard)))
+                                     (and vc
+                                          (ecard-get-property-value vc 'rev))))
+                              (ecard-get-property-value final-vc 'rev))))
+          (ecard-sync--replace-cached-resource server-resource new-resource)
 
-        (when update-org-id
-          (org-set-property "ID" uid))
-        (ecard-sync-ecard-to-org final-vc)
+          ;; PUT succeeded; now safe to mutate the buffer.  If anything
+          ;; in this block signals, the local file's SYNCED stamp will
+          ;; not advance, which is the conservative choice.
+          (when preserve-old-id
+            (org-set-property "OLD_ID" preserve-old-id))
+          (when update-org-id
+            (org-set-property "ID" final-uid))
+          ;; Reflect any server-side normalization back into the
+          ;; merged vCard so `ecard-sync-ecard-to-org' writes the
+          ;; canonical UID/REV the server returned.
+          (when (and final-uid
+                     (not (equal final-uid
+                                 (ecard-get-property-value final-vc 'uid))))
+            (ecard-set-property final-vc 'uid final-uid))
+          (when (and final-rev
+                     (not (equal final-rev
+                                 (ecard-get-property-value final-vc 'rev))))
+            (ecard-set-property final-vc 'rev final-rev))
+          (ecard-sync-ecard-to-org final-vc)
 
-        (org-back-to-heading t)
-        (org-set-property "SYNCED"
-                          (format-time-string "[%Y-%m-%d %a %H:%M]"))
+          (org-back-to-heading t)
+          (org-set-property "SYNCED"
+                            (format-time-string "[%Y-%m-%d %a %H:%M]"))
 
-        (message "Synced \"%s\": %s" local-fn action)))))
+          (message "Synced \"%s\": %s" local-fn action))))))
 
 (defcustom ecard-sync-error-budget 10
   "Number of consecutive errors that abort `ecard-sync-all-entries'.
