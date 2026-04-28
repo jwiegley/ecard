@@ -978,6 +978,54 @@ the same shape `url.el' would create.  The function must signal
          :type 'ecard-carddav-http-error)))
     (should-not (get-buffer sentinel-name))))
 
+(ert-deftest ecard-carddav-test-h6-rejects-auth-while-url-debug ()
+  "H-CARDDAV-6: when `url-debug' is enabled, `--request' MUST refuse
+to construct the Authorization header (refusing the request
+loudly is better than silently leaking Basic credentials into
+*Messages* and *URL-DEBUG*)."
+  (let ((auth (ecard-carddav-auth-basic-create
+               :username "u" :password "p"))
+        (ecard-carddav-allow-insecure t))
+    (let ((url-debug t))
+      (should-error
+       (ecard-carddav--request "GET" "http://localhost:1/" auth)
+       :type 'ecard-carddav-http-error))))
+
+(ert-deftest ecard-carddav-test-h7-same-origin-p ()
+  "H-CARDDAV-7: the `--same-origin-p' helper must consider scheme,
+host, and effective port together.  A redirect that drops https
+to http is treated as cross-origin even when host and port look
+equivalent."
+  (let ((u (lambda (s) (url-generic-parse-url s))))
+    ;; Identical URLs match.
+    (should (ecard-carddav--same-origin-p
+             (funcall u "https://example.com/a")
+             (funcall u "https://example.com/b")))
+    ;; Path differs but origin same -- still same origin.
+    (should (ecard-carddav--same-origin-p
+             (funcall u "https://example.com/")
+             (funcall u "https://example.com/principals/user/")))
+    ;; Different host.
+    (should-not (ecard-carddav--same-origin-p
+                 (funcall u "https://example.com/")
+                 (funcall u "https://attacker.example/")))
+    ;; Different scheme (https -> http).
+    (should-not (ecard-carddav--same-origin-p
+                 (funcall u "https://example.com/")
+                 (funcall u "http://example.com/")))
+    ;; Same host, different port.
+    (should-not (ecard-carddav--same-origin-p
+                 (funcall u "https://example.com:443/")
+                 (funcall u "https://example.com:8443/")))
+    ;; Implicit default port matches explicit default port.
+    (should (ecard-carddav--same-origin-p
+             (funcall u "https://example.com/")
+             (funcall u "https://example.com:443/")))
+    ;; Case-insensitive host match.
+    (should (ecard-carddav--same-origin-p
+             (funcall u "https://Example.COM/")
+             (funcall u "https://example.com/")))))
+
 (ert-deftest ecard-carddav-test-h4-auth-function-cached-within-ttl ()
   "H-CARDDAV-4: function-typed `:auth' on a server is invoked once
 per TTL window, not per HTTP request.  Otherwise an interactive

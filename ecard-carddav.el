@@ -581,11 +581,37 @@ identical to before -- the returned buffer survives because the
 caller's `unwind-protect' kills it when it is done -- while ensuring
 no work buffer survives a timeout, network error, or signal.
 
-The request is guarded by `ecard-carddav--assert-secure-url' (refuses
-plaintext) and runs with `gnutls-verify-error' bound to t and
-`network-security-level' bound to `high', so a self-signed or
+H-CARDDAV-6: any caller who enables `url-debug' or sets
+`debug-on-error' to t will see the Basic-Auth header dumped into
+*Messages*, *URL-DEBUG*, and the backtrace buffer because url.el
+serializes outgoing headers in plain text before they are sent.  We
+cannot fully suppress that without monkey-patching url.el, but we
+DO refuse to construct the Authorization header at all if
+`url-debug' is currently non-nil -- the request fails loudly with
+`ecard-carddav-http-error' rather than silently leaking the
+credential.  The user must disable url-debug to retry.
+
+H-CARDDAV-7: `url-retrieve-synchronously' follows 3xx automatically
+and `url.el' does NOT strip Authorization on cross-origin redirects.
+A malicious server (or one with a misconfigured proxy) can return
+`302 Location: http://attacker.example/' and our PROPFIND becomes a
+credential exfiltration POST.  After retrieval we inspect
+`url-current-object' on the response buffer and verify the (host,
+port) tuple still matches the request URL; if it does not, we kill
+the response buffer and signal `ecard-carddav-http-error' so the
+caller cannot accidentally trust the response body.
+
+The request is also guarded by `ecard-carddav--assert-secure-url'
+(refuses plaintext) and runs with `gnutls-verify-error' bound to t
+and `network-security-level' bound to `high', so a self-signed or
 expired certificate causes a hard failure rather than a silent
 warning even on Emacs builds where the global default is permissive."
+  (when (and auth (boundp 'url-debug) url-debug)
+    (signal 'ecard-carddav-http-error
+            (list "Refusing to construct Authorization header while \
+`url-debug' is enabled (would leak Basic credentials to *Messages* and \
+*URL-DEBUG*).  Set `url-debug' to nil to retry."
+                  url)))
   (ecard-carddav--assert-secure-url url)
   (let* ((url-request-method method)
          (url-request-extra-headers
@@ -616,6 +642,29 @@ warning even on Emacs builds where the global default is permissive."
           (unless response-buffer
             (signal 'ecard-carddav-http-error
                     (list "Request timeout or transport failure" url)))
+          ;; H-CARDDAV-7: cross-origin redirect check.  If url.el
+          ;; followed a 3xx into a different host or scheme than the
+          ;; one we asked for, we MUST treat the response as
+          ;; untrusted because url.el will have re-sent our
+          ;; Authorization header to whatever the redirect named.
+          (when auth
+            (let ((requested (url-generic-parse-url url))
+                  (final (with-current-buffer response-buffer
+                           (and (boundp 'url-current-object)
+                                url-current-object))))
+              (when (and final
+                         (not (ecard-carddav--same-origin-p
+                               requested final)))
+                (kill-buffer response-buffer)
+                (setq response-buffer nil)
+                (signal 'ecard-carddav-http-error
+                        (list "Refusing cross-origin redirect"
+                              (format "%s://%s -> %s://%s"
+                                      (url-type requested)
+                                      (url-host requested)
+                                      (url-type final)
+                                      (url-host final))
+                              url)))))
           response-buffer)
       ;; If we did not return a buffer (timeout/abort/signal), sweep
       ;; any new ` *http*' work buffer that url.el may have created
@@ -628,6 +677,32 @@ warning even on Emacs builds where the global default is permissive."
                      (string-match-p "\\` \\*http"
                                      (or (buffer-name b) "")))
             (ignore-errors (kill-buffer b))))))))
+
+(defun ecard-carddav--same-origin-p (a b)
+  "Return non-nil if URLs A and B share scheme, host, and effective port.
+H-CARDDAV-7 helper.  Both arguments are objects from
+`url-generic-parse-url'.  Two URLs are same-origin when their
+`url-type' (case-insensitive), `url-host' (case-insensitive), and
+effective port match.  An unspecified port is normalized to the
+scheme default (443 for https, 80 for http).  This intentionally
+treats `http' and `https' as different origins even when host and
+port would otherwise look equivalent, because dropping TLS during
+a redirect is itself an exfiltration risk."
+  (let* ((a-type (downcase (or (url-type a) "")))
+         (b-type (downcase (or (url-type b) "")))
+         (a-host (downcase (or (url-host a) "")))
+         (b-host (downcase (or (url-host b) "")))
+         (default-port (cond ((string= a-type "https") 443)
+                             ((string= a-type "http") 80)
+                             (t nil)))
+         (a-port (or (url-port a) default-port))
+         (b-port (or (url-port b)
+                     (cond ((string= b-type "https") 443)
+                           ((string= b-type "http") 80)
+                           (t nil)))))
+    (and (string= a-type b-type)
+         (string= a-host b-host)
+         (equal a-port b-port))))
 
 (defun ecard-carddav--request-with-retry (method url auth &optional body content-type headers)
   "Make HTTP request with automatic retry on failure.
