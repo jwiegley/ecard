@@ -1156,11 +1156,28 @@ servers that only support vCard 3.0 (e.g., Radicale)."
          (serialized (if (string= version "3.0")
                          (ecard-compat-serialize ecard-obj)
                        (ecard-serialize ecard-obj)))
-         (ecard-data (encode-coding-string
-                      (if (eq line-endings 'lf)
-                          (replace-regexp-in-string "\r\n" "\n" serialized)
-                        serialized)
-                      'utf-8))
+         ;; H-CARDDAV-10: always normalize the serializer's output
+         ;; to a canonical line-ending FIRST and then convert to the
+         ;; caller's preference.  The previous implementation only
+         ;; touched line endings when LINE-ENDINGS was `lf', so a
+         ;; serializer that emitted bare LF (a 3.0 path on some
+         ;; platforms) silently went out without CRLF normalization
+         ;; even though RFC 6350 §3.2 mandates CRLF on the wire.  We
+         ;; strip CR and re-add CRLF (or keep LF if explicitly
+         ;; requested) so the body shape is deterministic regardless
+         ;; of which serializer ran.
+         (lf-text (replace-regexp-in-string "\r\n" "\n" serialized))
+         (final-text (if (eq line-endings 'lf)
+                         lf-text
+                       (replace-regexp-in-string "\n" "\r\n" lf-text)))
+         (ecard-data (encode-coding-string final-text 'utf-8))
+         ;; H-CARDDAV-10: include `version=3.0' or `version=4.0' in
+         ;; the Content-Type so legacy 3.0-only servers do not
+         ;; reject a 4.0-flavored body and modern 4.0 servers do
+         ;; not get confused by missing version metadata.  RFC 6350
+         ;; §10.1 registers `version' as a media-type parameter.
+         (content-type (format "text/vcard; charset=utf-8; version=%s"
+                               version))
          ;; RFC 6352 §6.3.2: a create-PUT must carry If-None-Match: * so
          ;; that two clients picking the same UID-derived path cannot
          ;; silently clobber each other.  An update-PUT must carry the
@@ -1170,7 +1187,7 @@ servers that only support vCard 3.0 (e.g., Radicale)."
                       (list (cons "If-Match" (format "\"%s\"" etag)))
                     (list (cons "If-None-Match" "*"))))
          (buffer (ecard-carddav--request-with-retry
-                  "PUT" url auth ecard-data "text/vcard; charset=utf-8" headers)))
+                  "PUT" url auth ecard-data content-type headers)))
     (unwind-protect
         (let ((status (ecard-carddav--get-http-status buffer)))
           (cond

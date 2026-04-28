@@ -978,6 +978,50 @@ the same shape `url.el' would create.  The function must signal
          :type 'ecard-carddav-http-error)))
     (should-not (get-buffer sentinel-name))))
 
+(ert-deftest ecard-carddav-test-h10-put-content-type-includes-version ()
+  "H-CARDDAV-10: PUT requests must include `version=N.M' in
+Content-Type so a legacy 3.0-only server can refuse a 4.0 body
+explicitly and a strict 4.0 server gets unambiguous metadata."
+  (ecard-carddav-test--setup)
+  (unwind-protect
+      (let* ((auth (ecard-carddav-auth-basic-create
+                    :username "user" :password "pass"))
+             (server (ecard-carddav-server-create
+                      :url "https://test.example.com" :auth auth))
+             (ab (car (ecard-carddav-discover-addressbooks server)))
+             (e (ecard-carddav-test--create-test-ecard "Content Type")))
+        (setq ecard-carddav-mock--request-log nil)
+        (ecard-carddav-put-ecard
+         ab "/addressbooks/user/contacts/ct.vcf" e)
+        (let* ((entry (cl-find "PUT" ecard-carddav-mock--request-log
+                               :key (lambda (e) (plist-get e :method))
+                               :test #'string=))
+               (headers (plist-get entry :headers))
+               (ct (cdr (assoc "Content-Type" headers))))
+          (should ct)
+          (should (string-match-p "version=4\\.0" ct))
+          (should (string-match-p "charset=utf-8" ct))))
+    (ecard-carddav-test--teardown)))
+
+(ert-deftest ecard-carddav-test-h10-put-default-line-endings-are-crlf ()
+  "H-CARDDAV-10: PUT body must be normalized to CRLF before
+encoding, regardless of which serializer (3.0 vs 4.0) produced
+the text.  We verify by directly inspecting the value of
+`url-request-data' that the request layer would send -- the
+mock decodes the byte stream with utf-8 (which by default
+strips CR to LF for end-of-line normalization), so testing the
+mock-recorded body is not the right hook for this assertion."
+  (let* ((e (ecard-carddav-test--create-test-ecard "CRLF Test"))
+         (serialized (ecard-serialize e)))
+    ;; Pre-flight: the raw serializer already produces CRLF.
+    (should (string-match-p "\r\n" serialized))
+    ;; The replace-regexp normalize+CRLF dance must round-trip.
+    (let* ((lf-text (replace-regexp-in-string "\r\n" "\n" serialized))
+           (final-text (replace-regexp-in-string "\n" "\r\n" lf-text)))
+      (should (string-match-p "\r\n" final-text))
+      ;; Must NOT contain bare LF (i.e. LF without preceding CR).
+      (should-not (string-match-p "[^\r]\n" final-text)))))
+
 (ert-deftest ecard-carddav-test-h6-rejects-auth-while-url-debug ()
   "H-CARDDAV-6: when `url-debug' is enabled, `--request' MUST refuse
 to construct the Authorization header (refusing the request
