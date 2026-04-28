@@ -2089,5 +2089,32 @@ Regression test for bug where such lines caused 'Invalid property line' errors."
     ;; (The fix skips whitespace-only lines in the parse loop)
     (should (ecard-p (ecard-parse "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Test\r\n\r\nEMAIL:test@example.com\r\nEND:VCARD")))))
 
+;;; C1 regression: unfolding must follow RFC 6350 §3.2 exactly
+
+(ert-deftest ecard-c1-unfold-only-fires-on-crlf-then-wsp ()
+  "Two adjacent CRLFs followed by a leading-WSP line are not a fold."
+  ;; If the unfolder collapsed any run of CR/LF, the second CRLF before
+  ;; ` continuation' would glue " continuation" onto VERSION:4.0.
+  (let* ((text "BEGIN:VCARD\r\nVERSION:4.0\r\n\r\n continuation\r\nFN:X\r\nEND:VCARD\r\n"))
+    ;; The blank line followed by a leading-WSP line is malformed
+    ;; vCard, but the unfolder must not silently glue " continuation"
+    ;; onto VERSION:4.0; the parser should either skip the orphan
+    ;; continuation or reject the input, but VERSION must remain "4.0".
+    (let ((vc (ignore-errors (ecard-parse text))))
+      (when vc
+        (should (equal (ecard-get-property-value vc 'version) "4.0"))))))
+
+(ert-deftest ecard-c1-unfold-bare-lf-not-followed-by-wsp ()
+  "Bare LF acts as a line separator; no fold occurs unless next char is WSP."
+  (let* ((text "BEGIN:VCARD\nVERSION:4.0\nFN:Bare LF\nEND:VCARD\n"))
+    (let ((vc (ecard-parse text)))
+      (should (equal (ecard-get-property-value vc 'fn) "Bare LF")))))
+
+(ert-deftest ecard-c1-unfold-tab-continuation ()
+  "CRLF + HTAB is a fold point (§3.2: SPACE *or* HTAB)."
+  (let* ((text "BEGIN:VCARD\r\nVERSION:4.0\r\nNOTE:Hello\r\n\tworld\r\nFN:X\r\nEND:VCARD\r\n"))
+    (let ((vc (ecard-parse text)))
+      (should (equal (ecard-get-property-value vc 'note) "Helloworld")))))
+
 (provide 'ecard-test)
 ;;; ecard-test.el ends here

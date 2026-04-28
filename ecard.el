@@ -298,31 +298,32 @@ Always returns t for valid slot names, nil otherwise."
 ;;; Internal utility functions
 
 (defun ecard--unfold-lines (text)
-  "Unfold vCard TEXT by removing CRLF followed by space or tab.
-Returns a list of unfolded lines.
-Per RFC 6350, the CRLF is removed but the space/tab is kept.
+  "Unfold vCard TEXT per RFC 6350 §3.2 and split into physical lines.
 
-Performance: Uses list accumulation for O(n) string building
-instead of O(n²) concatenation."
-  (let ((lines (split-string text "[\r\n]+" t)))
-    (cl-loop with result = nil
-             with current-parts = nil  ; Accumulate line parts in reverse
-             for line in lines
-             do (if (string-match-p "^[ \t]" line)
-                    ;; Continuation line - accumulate the continuation (without leading space/tab)
-                    (push (substring line 1) current-parts)
-                  ;; New property line - complete previous line if any
-                  (progn
-                    (when current-parts
-                      ;; Build completed line from accumulated parts - O(n)
-                      (push (mapconcat #'identity (nreverse current-parts) "") result)
-                      (setq current-parts nil))
-                    ;; Start new line
-                    (setq current-parts (list line))))
-             finally (when current-parts
-                       ;; Complete final line
-                       (push (mapconcat #'identity (nreverse current-parts) "") result))
-             finally return (nreverse result))))
+§3.2 specifies that *only* a line break (CRLF) immediately followed by
+a single white-space character (SPACE or HTAB) is a fold point: the
+CRLF and the WSP are both removed and the lines are concatenated.
+
+Per RFC, this means the unfolder must:
+
+* recognize precisely CRLF+WSP, LF+WSP, or CR+WSP as a single fold
+  marker (and consume the WSP, not just the line break);
+* leave a CRLF that is *followed by a non-WSP character* alone --
+  that's a regular line boundary;
+* not collapse runs of CRLF (`\\r\\n\\r\\n[ \\t]' is a blank line then
+  a leading-WSP line, not a single fold);
+* tolerate bare LF/CR as line separators on input from broken
+  serializers, while still preserving the physical-line structure
+  between them so that `[ \\t]\\r\\n' on a line by itself is not a
+  fold point.
+
+This is implemented as a single regex pass over the raw text followed
+by a final split, rather than the previous approach of pre-splitting
+on any run of CR/LF (which lost the original boundary information and
+fired the unfolder across blank lines)."
+  (let* ((unfolded (replace-regexp-in-string
+                    "\r\n[ \t]\\|\n[ \t]\\|\r[ \t]" "" text)))
+    (split-string unfolded "\r\n\\|\n\\|\r" t)))
 
 (defun ecard--unescape-value (value)
   "Unescape vCard VALUE according to RFC 6350.
