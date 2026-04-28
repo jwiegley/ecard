@@ -470,6 +470,113 @@ is unibyte UTF-8 containing bytes >= 0x80 (e.g., Bahá'í)."
       ;; The UTF-8 bytes for "á" (0xC3 0xA1) and "í" (0xC3 0xAD) must be intact
       (should (string-match-p "Bah" (decode-coding-string request 'utf-8))))))
 
+;;; H-SYNC-5/6: heading filter and error classification
+
+(ert-deftest ecard-sync-test-entry-is-contact-by-tag ()
+  "H-SYNC-5: a heading carrying `ecard-sync-entry-tag' is a contact."
+  (with-current-buffer (generate-new-buffer "*ecard-sync-test-tag*")
+    (org-mode)
+    (insert "* Project Notes\n")
+    (insert "* Jane Doe                  :CONTACT:\n")
+    (insert ":PROPERTIES:\n:ID: x-1\n:END:\n")
+    (insert "* Random Heading\n")
+    (let ((ecard-sync-entry-tag "CONTACT")
+          (ecard-sync-entry-properties '("EMAIL" "PHONE" "ADDRESS"))
+          (ecard-sync-entry-predicate nil)
+          (results '()))
+      (goto-char (point-min))
+      (org-map-entries
+       (lambda ()
+         (push (cons (org-get-heading t t t t)
+                     (ecard-sync--entry-is-contact-p))
+               results)))
+      (setq results (nreverse results))
+      (should (equal (length results) 3))
+      (should-not (cdr (nth 0 results)))   ; "Project Notes" -> no
+      (should      (cdr (nth 1 results)))  ; "Jane Doe" -> yes
+      (should-not (cdr (nth 2 results)))))  ; "Random Heading" -> no
+  (kill-buffer "*ecard-sync-test-tag*"))
+
+(ert-deftest ecard-sync-test-entry-is-contact-by-property ()
+  "H-SYNC-5: a heading carrying one of `ecard-sync-entry-properties'
+is a contact even without the tag."
+  (with-current-buffer (generate-new-buffer "*ecard-sync-test-prop*")
+    (org-mode)
+    (insert "* Untagged Contact\n")
+    (insert ":PROPERTIES:\n:EMAIL: jd@example.com\n:END:\n")
+    (insert "* Untagged Non-Contact\n")
+    (insert ":PROPERTIES:\n:ID: only-id\n:END:\n")
+    (let ((ecard-sync-entry-tag "CONTACT")
+          (ecard-sync-entry-properties '("EMAIL" "PHONE" "ADDRESS"))
+          (ecard-sync-entry-predicate nil))
+      (goto-char (point-min))
+      (search-forward "Untagged Contact")
+      (should (ecard-sync--entry-is-contact-p))
+      (search-forward "Untagged Non-Contact")
+      ;; ID alone does NOT qualify, since virtually every org-id
+      ;; tracked heading carries one (the comment in the defcustom
+      ;; explicitly excludes ID).
+      (should-not (ecard-sync--entry-is-contact-p))))
+  (kill-buffer "*ecard-sync-test-prop*"))
+
+(ert-deftest ecard-sync-test-entry-is-contact-via-predicate ()
+  "H-SYNC-5: a custom `ecard-sync-entry-predicate' replaces the
+built-in tag/property logic."
+  (with-current-buffer (generate-new-buffer "*ecard-sync-test-pred*")
+    (org-mode)
+    (insert "* Some Heading\n:PROPERTIES:\n:CUSTOM_TAG: yes\n:END:\n")
+    (let ((ecard-sync-entry-tag "CONTACT")
+          (ecard-sync-entry-properties '("EMAIL"))
+          (ecard-sync-entry-predicate
+           (lambda () (org-entry-get nil "CUSTOM_TAG"))))
+      (goto-char (point-min))
+      (search-forward "Some Heading")
+      ;; Built-in filter would reject (no tag, no EMAIL); custom
+      ;; predicate accepts.
+      (should (ecard-sync--entry-is-contact-p))))
+  (kill-buffer "*ecard-sync-test-pred*"))
+
+(ert-deftest ecard-sync-test-abort-on-fatal-401 ()
+  "H-SYNC-6: a 401 from the server is fatal -- the loop must abort
+rather than re-issue the same broken request once per heading."
+  (let ((err '(ecard-carddav-http-error "Failed" 401
+                                        "https://srv.example/contacts/")))
+    (should (ecard-sync--abort-on-fatal-p err))))
+
+(ert-deftest ecard-sync-test-abort-on-fatal-500 ()
+  "H-SYNC-6: 5xx server errors are also fatal."
+  (let ((err '(ecard-carddav-http-error "Internal Server Error" 503 "")))
+    (should (ecard-sync--abort-on-fatal-p err))))
+
+(ert-deftest ecard-sync-test-abort-not-fatal-404 ()
+  "H-SYNC-6: a 404 (resource not found) is NOT fatal -- the next
+heading might exist on the server even though this one does not."
+  (let ((err '(ecard-carddav-http-error "Not Found" 404 "")))
+    (should-not (ecard-sync--abort-on-fatal-p err))))
+
+(ert-deftest ecard-sync-test-abort-not-fatal-non-http-error ()
+  "H-SYNC-6: a generic `error' (e.g. local Org parse failure) is not
+classified as fatal -- only HTTP-layer 401/403/5xx are.  Local
+errors fall through to the consecutive-errors budget instead."
+  (let ((err '(error "ID property has invalid format")))
+    (should-not (ecard-sync--abort-on-fatal-p err))))
+
+(ert-deftest ecard-sync-test-error-log-records-heading-and-signal ()
+  "H-SYNC-6: `ecard-sync--log-error' must record both the heading
+text and the underlying signal data so the user can correlate the
+log line with the offending entry."
+  (let ((ecard-sync--error-log-buffer-name " *ecard-sync-test-log*"))
+    (when (get-buffer ecard-sync--error-log-buffer-name)
+      (kill-buffer ecard-sync--error-log-buffer-name))
+    (ecard-sync--log-error "Jane Doe"
+                           '(ecard-carddav-http-error "Forbidden" 403))
+    (with-current-buffer ecard-sync--error-log-buffer-name
+      (let ((text (buffer-string)))
+        (should (string-match-p "Jane Doe" text))
+        (should (string-match-p "ecard-carddav-http-error" text))
+        (should (string-match-p "403" text))))
+    (kill-buffer ecard-sync--error-log-buffer-name)))
+
 ;;; H-SYNC-1: scoped advice tests
 
 (ert-deftest ecard-sync-test-advice-not-installed-at-load ()

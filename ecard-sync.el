@@ -984,15 +984,123 @@ failures uniformly, instead of hammering it once per heading."
   :type 'integer
   :group 'ecard-sync)
 
+(defcustom ecard-sync-entry-tag "CONTACT"
+  "Org tag that marks a heading as a contact for `ecard-sync-all-entries'.
+When non-nil, only headings carrying this tag (or one of the property
+names listed in `ecard-sync-entry-properties', or matching
+`ecard-sync-entry-predicate' if non-nil) are synced.
+
+H-SYNC-5: the original implementation called `org-map-entries' with no
+predicate, so every heading in the buffer was treated as a contact.
+A `* Notes' or `* Meeting agenda' heading nested inside the contact
+tree would be uploaded as a vCard whose FN was the literal text
+\"Notes\" -- in the worst case overwriting a real server contact named
+\"Notes\".  Filtering by tag matches the org-contacts convention and
+matches what most users intuitively expect.
+
+Set to nil to disable tag-based filtering and rely on
+`ecard-sync-entry-properties' / `ecard-sync-entry-predicate' alone."
+  :type '(choice (const :tag "Disable tag filter" nil)
+                 (string :tag "Tag name"))
+  :group 'ecard-sync)
+
+(defcustom ecard-sync-entry-properties '("EMAIL" "PHONE" "ADDRESS")
+  "Org property names whose presence marks a heading as a contact.
+A heading qualifies for `ecard-sync-all-entries' if it carries the
+`ecard-sync-entry-tag' OR has at least one of these properties.  An
+entry matched only by `ID' would not qualify, because nearly every
+org-id-tracked heading has an ID -- requiring at least one
+contact-shaped property avoids accidentally syncing every heading
+that ever passed through `org-id-get-create'."
+  :type '(repeat string)
+  :group 'ecard-sync)
+
+(defcustom ecard-sync-entry-predicate nil
+  "Optional predicate to decide whether a heading should be synced.
+Called with point on the heading; the heading is synced when the
+predicate returns non-nil.
+
+When nil (the default), the built-in tag/property filter is used; see
+`ecard-sync-entry-tag' and `ecard-sync-entry-properties'.
+
+A non-nil predicate REPLACES the built-in filter rather than
+augmenting it, because the most common reason to install a custom
+predicate is exactly to opt out of the defaults."
+  :type '(choice (const :tag "Use built-in filter" nil)
+                 function)
+  :group 'ecard-sync)
+
+(defun ecard-sync--entry-is-contact-p ()
+  "Return non-nil when the heading at point should be synced as a contact.
+Honors `ecard-sync-entry-predicate' if set; otherwise checks for
+`ecard-sync-entry-tag' (case-sensitive, as Org tags are) or any of
+`ecard-sync-entry-properties'.
+
+Without this filter, `ecard-sync-all-entries' walks every heading in
+the buffer and uploads each as a vCard (H-SYNC-5)."
+  (cond
+   ((functionp ecard-sync-entry-predicate)
+    (funcall ecard-sync-entry-predicate))
+   (t
+    (or (and ecard-sync-entry-tag
+             (member ecard-sync-entry-tag (org-get-tags nil t)))
+        (cl-some (lambda (prop)
+                   (let ((v (org-entry-get nil prop)))
+                     (and v (not (string-empty-p (string-trim v))))))
+                 ecard-sync-entry-properties)))))
+
+(defvar ecard-sync--error-log-buffer-name "*ecard-sync errors*"
+  "Name of the buffer where `ecard-sync-all-entries' logs failures.")
+
+(defun ecard-sync--log-error (heading err)
+  "Append a one-line summary of ERR (and HEADING) to the error log buffer.
+Each call records both the message form and the underlying signal
+data, because `error-message-string' on a structured signal like
+`ecard-carddav-http-error' would otherwise lose the status code that
+makes the failure actionable (H-SYNC-6)."
+  (let ((buf (get-buffer-create ecard-sync--error-log-buffer-name)))
+    (with-current-buffer buf
+      (goto-char (point-max))
+      (insert (format "[%s] %s :: %s :: %S\n"
+                      (format-time-string "%Y-%m-%d %H:%M:%S")
+                      (or heading "<no heading>")
+                      (or (and (consp err) (symbolp (car err)) (car err))
+                          'error)
+                      err)))))
+
+(defun ecard-sync--abort-on-fatal-p (err)
+  "Return non-nil when ERR represents a server condition we must NOT retry.
+401 (auth failure), 403 (forbidden), and any 5xx response are
+classified as fatal: the configuration is wrong or the server is
+broken, and re-issuing the same request a thousand more times in
+the loop will not change the answer.  Treating them as terminal
+keeps the user from getting a wall of identical error lines and
+spares the server an avoidable DoS-shaped request burst (H-SYNC-6)."
+  (and (consp err)
+       (eq (car err) 'ecard-carddav-http-error)
+       (let ((data (cdr err)))
+         (cl-some (lambda (item)
+                    (and (integerp item)
+                         (or (= item 401)
+                             (= item 403)
+                             (>= item 500))))
+                  data))))
+
 ;;;###autoload
 (defun ecard-sync-all-entries ()
   "Synchronize all org-contacts entries in current buffer.
 
 Uses `org-map-entries' so that each call to `ecard-sync-entry' (which
 rewrites the heading and inserts properties) does not interact with the
-caller's iteration cursor.  Aborts after `ecard-sync-error-budget'
-consecutive failures so a downed or auth-broken server cannot drive an
-arbitrarily long retry storm."
+caller's iteration cursor.  Filters headings via
+`ecard-sync--entry-is-contact-p' so we do not turn an unrelated
+`* Meeting notes' heading into a vCard (H-SYNC-5).
+
+Errors are routed through `ecard-sync--log-error' so the user can read
+the full backtrace in `*ecard-sync errors*' instead of seeing only the
+last `(message ...)' in the echo area, and the loop aborts immediately
+on a fatal server condition (401, 403, 5xx) instead of issuing the
+same broken request once per heading (H-SYNC-6)."
   (interactive)
   (unless (derived-mode-p 'org-mode)
     (user-error "Not in org-mode buffer"))
@@ -1003,32 +1111,57 @@ arbitrarily long retry storm."
   (ecard-sync--with-url-fix
    (let ((count 0)
          (errors 0)
+         (skipped 0)
          (consecutive-errors 0)
          (aborted nil))
      (save-excursion
        (org-map-entries
         (lambda ()
           (unless aborted
-            (condition-case err
-                (progn
-                  (ecard-sync--do-entry)
-                  (setq count (1+ count)
-                        consecutive-errors 0))
-              (quit (setq aborted 'quit) (signal (car err) (cdr err)))
-              (error
-               (setq errors (1+ errors)
-                     consecutive-errors (1+ consecutive-errors))
-               (message "Error syncing entry: %s"
-                        (error-message-string err))
-               (when (>= consecutive-errors ecard-sync-error-budget)
-                 (setq aborted 'budget))))))
+            (cond
+             ;; H-SYNC-5: skip headings that don't look like a contact.
+             ((not (ecard-sync--entry-is-contact-p))
+              (setq skipped (1+ skipped)))
+             (t
+              (let ((heading (org-get-heading t t t t)))
+                (condition-case err
+                    (progn
+                      (ecard-sync--do-entry)
+                      (setq count (1+ count)
+                            consecutive-errors 0))
+                  ;; `quit' propagates cleanly so C-g actually
+                  ;; interrupts mid-loop (H-SYNC-6).
+                  (quit
+                   (setq aborted 'quit)
+                   (signal (car err) (cdr err)))
+                  ;; Fatal server condition: log, mark aborted,
+                  ;; stop walking.
+                  (ecard-carddav-http-error
+                   (setq errors (1+ errors))
+                   (ecard-sync--log-error heading err)
+                   (when (ecard-sync--abort-on-fatal-p err)
+                     (setq aborted 'fatal)))
+                  (error
+                   (setq errors (1+ errors)
+                         consecutive-errors (1+ consecutive-errors))
+                   (ecard-sync--log-error heading err)
+                   (when (>= consecutive-errors ecard-sync-error-budget)
+                     (setq aborted 'budget)))))))))
         nil 'file))
      (cond
+      ((eq aborted 'fatal)
+       (message "Sync aborted on fatal server error (synced %d, errors %d, skipped %d).  See %s"
+                count errors skipped ecard-sync--error-log-buffer-name))
       ((eq aborted 'budget)
-       (message "Sync aborted after %d consecutive errors (synced %d, errors %d)"
-                ecard-sync-error-budget count errors))
+       (message "Sync aborted after %d consecutive errors (synced %d, errors %d, skipped %d).  See %s"
+                ecard-sync-error-budget count errors skipped
+                ecard-sync--error-log-buffer-name))
       (t
-       (message "Synced %d entries (%d errors)" count errors))))))
+       (if (zerop errors)
+           (message "Synced %d entries (%d skipped)" count skipped)
+         (message "Synced %d entries (%d errors, %d skipped).  See %s"
+                  count errors skipped
+                  ecard-sync--error-log-buffer-name)))))))
 
 (provide 'ecard-sync)
 ;;; ecard-sync.el ends here
