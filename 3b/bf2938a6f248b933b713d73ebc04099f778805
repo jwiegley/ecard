@@ -1,0 +1,23 @@
+ecard-org-test.el
+  f65bdb2513851dfd 557-559,1067-1068,1083-1084,1088,1103-1104,1189-1192,1325-1327
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.3.5",
+  "base_commit_sha": "3bbf2938a6f248b933b713d73ebc04099f778805",
+  "prompts": {
+    "f65bdb2513851dfd": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "0d0ec4ab-1882-46fb-963d-9f430d72a2db",
+        "model": "claude-opus-4-7"
+      },
+      "human_author": "John Wiegley <johnw@newartisans.com>",
+      "messages": [],
+      "total_additions": 17,
+      "total_deletions": 13,
+      "accepted_lines": 332,
+      "overriden_lines": 0
+    }
+  }
+}
