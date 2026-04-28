@@ -547,79 +547,81 @@ Returns alist of widgets created."
           (push (ecard-property :name "URL" :value value) urls))))
     (nreverse urls)))
 
+(defun ecard-widget--apply-single-text-slot
+    (new-ecard original-ecard accessor setter prop-name widget-key)
+  "Update single-text slot on NEW-ECARD from widget WIDGET-KEY.
+ACCESSOR reads the slot, SETTER writes it (e.g. `ecard-org' and a
+function that wraps `setf' on it).  ORIGINAL-ECARD is the ecard prior
+to user editing.
+
+If the widget value is empty, the slot is cleared *only if* it had a
+value in ORIGINAL-ECARD: a no-op blank widget never destroys data on
+save.  PROP-NAME is the uppercase RFC property name used to construct
+a fresh `ecard-property' when a non-empty value is committed."
+  (let* ((widget-val (ecard-widget--get-widget-value widget-key))
+         (had-value (not (null (funcall accessor original-ecard)))))
+    (cond
+     ((and widget-val (not (string-empty-p widget-val)))
+      (funcall setter new-ecard
+               (list (ecard-property :name prop-name :value widget-val))))
+     (had-value
+      (funcall setter new-ecard nil)))))
+
 ;;;###autoload
 (defun ecard-widget-get-value ()
   "Extract ecard object from current widget form.
-Returns a new ecard object with values from the widgets."
+
+Returns a fresh ecard built from a clone of the original so that
+properties not represented in the widget UI (BDAY, ANNIVERSARY, KEY,
+IMPP, LANG, CATEGORIES, TZ, PHOTO, RELATED, X-*…) survive untouched.
+For the single-text slots that *are* shown (ORG, TITLE, ROLE, NOTE),
+clearing happens only when the original had a value the user emptied;
+a widget that started empty and stays empty is a no-op so that a save
+flow never destroys data the widget didn't represent."
   (unless ecard-widget--ecard
     (error "No ecard associated with this buffer"))
 
-  ;; Start with a copy of the original ecard to preserve properties we don't edit
-  ;; Try strict parser first, fall back to lenient parser with suppressed warnings
-  (let* ((text (ecard-serialize ecard-widget--ecard))
+  (let* ((original ecard-widget--ecard)
+         (text (ecard-serialize original))
          (new-ecard (condition-case nil
                         (ecard-parse text)
                       (ecard-parse-error
                        (let ((inhibit-message t))
                          (ecard-compat-parse text))))))
 
-    ;; FN (required)
     (let ((fn-val (ecard-widget--get-widget-value 'fn)))
       (when (and fn-val (not (string-empty-p fn-val)))
         (setf (ecard-fn new-ecard)
               (list (ecard-property :name "FN" :value fn-val)))))
 
-    ;; Structured name (N) - only set if at least one component is non-empty
     (let ((given (or (ecard-widget--get-widget-value 'n-given) ""))
           (family (or (ecard-widget--get-widget-value 'n-family) ""))
           (additional (or (ecard-widget--get-widget-value 'n-additional) ""))
           (prefix (or (ecard-widget--get-widget-value 'n-prefix) ""))
           (suffix (or (ecard-widget--get-widget-value 'n-suffix) "")))
-      (if (cl-some (lambda (s) (not (string-empty-p s)))
-                   (list family given additional prefix suffix))
-          (setf (ecard-n new-ecard)
-                (list (ecard-property :name "N"
-                                      :value (list family given additional prefix suffix))))
-        ;; Keep original N if all widget fields are empty
-        nil))
+      (when (cl-some (lambda (s) (not (string-empty-p s)))
+                     (list family given additional prefix suffix))
+        (setf (ecard-n new-ecard)
+              (list (ecard-property :name "N"
+                                    :value (list family given additional prefix suffix))))))
 
-    ;; Emails
     (setf (ecard-email new-ecard) (ecard-widget--extract-emails))
-
-    ;; Telephones
     (setf (ecard-tel new-ecard) (ecard-widget--extract-tels))
-
-    ;; Addresses
     (setf (ecard-adr new-ecard) (ecard-widget--extract-addresses))
-
-    ;; Organization
-    (let ((org-val (ecard-widget--get-widget-value 'org)))
-      (if (and org-val (not (string-empty-p org-val)))
-          (setf (ecard-org new-ecard)
-                (list (ecard-property :name "ORG" :value org-val)))
-        (setf (ecard-org new-ecard) nil)))
-
-    (let ((title-val (ecard-widget--get-widget-value 'title)))
-      (if (and title-val (not (string-empty-p title-val)))
-          (setf (ecard-title new-ecard)
-                (list (ecard-property :name "TITLE" :value title-val)))
-        (setf (ecard-title new-ecard) nil)))
-
-    (let ((role-val (ecard-widget--get-widget-value 'role)))
-      (if (and role-val (not (string-empty-p role-val)))
-          (setf (ecard-role new-ecard)
-                (list (ecard-property :name "ROLE" :value role-val)))
-        (setf (ecard-role new-ecard) nil)))
-
-    ;; URLs
     (setf (ecard-url new-ecard) (ecard-widget--extract-urls))
 
-    ;; Notes
-    (let ((note-val (ecard-widget--get-widget-value 'note)))
-      (if (and note-val (not (string-empty-p note-val)))
-          (setf (ecard-note new-ecard)
-                (list (ecard-property :name "NOTE" :value note-val)))
-        (setf (ecard-note new-ecard) nil)))
+    (ecard-widget--apply-single-text-slot
+     new-ecard original
+     #'ecard-org (lambda (vc v) (setf (ecard-org vc) v)) "ORG" 'org)
+    (ecard-widget--apply-single-text-slot
+     new-ecard original
+     #'ecard-title (lambda (vc v) (setf (ecard-title vc) v)) "TITLE" 'title)
+    (ecard-widget--apply-single-text-slot
+     new-ecard original
+     #'ecard-role (lambda (vc v) (setf (ecard-role vc) v)) "ROLE" 'role)
+    (ecard-widget--apply-single-text-slot
+     new-ecard original
+     #'ecard-note (lambda (vc v) (setf (ecard-note vc) v)) "NOTE" 'note)
 
     new-ecard))
 

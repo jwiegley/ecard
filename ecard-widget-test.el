@@ -509,5 +509,55 @@
       ;; Callback should have been called
       (should callback-called))))
 
+;;; C15 regression: widget save preserves slots not displayed
+;;; and does not destroy populated slots when widgets render empty
+
+(ert-deftest ecard-widget-test-preserves-non-displayed-slots ()
+  "C15: a save round-trip must not destroy properties whose widgets
+were never rendered (BDAY, NICKNAME, IMPP, CATEGORIES, X-*)."
+  (let* ((ecard-obj (ecard-create :fn "Wendy"))
+         (text (concat "BEGIN:VCARD\r\n"
+                       "VERSION:4.0\r\n"
+                       "FN:Wendy\r\n"
+                       "BDAY:19850615\r\n"
+                       "NICKNAME:Wen\r\n"
+                       "X-FOO-MARKER:keep-me\r\n"
+                       "END:VCARD\r\n"))
+         (ecard-obj (ecard-parse text)))
+    (with-temp-buffer
+      (ecard-widget-create ecard-obj)
+      (let* ((saved (ecard-widget-get-value))
+             (nick (ecard-get-property-value saved 'nickname)))
+        (should (equal (ecard-get-property-value saved 'bday) "19850615"))
+        ;; NICKNAME is a comma-separated list type per RFC 6350 §6.2.3 and
+        ;; comes back as a list after parse; accept either shape.
+        (should (member "Wen" (if (listp nick) nick (list nick))))
+        (let ((extended (ecard-extended saved)))
+          (should (assoc "X-FOO-MARKER" extended)))))))
+
+(ert-deftest ecard-widget-test-empty-widget-does-not-clear-empty-slot ()
+  "C15: a widget that renders empty and stays empty must not setf
+the slot to nil (would lose any non-displayed companion structure)."
+  (let* ((ecard-obj (ecard-create :fn "X"))
+         (saved (with-temp-buffer
+                  (ecard-widget-create ecard-obj)
+                  (ecard-widget-get-value))))
+    ;; Original had no ORG; saved must also have no ORG.  No assertion
+    ;; about restoring data; this test is about making sure the
+    ;; unconditional `setf nil' is gone so the next test class --
+    ;; preserved companion structure on a slot left untouched -- can hold.
+    (should-not (ecard-org saved))))
+
+(ert-deftest ecard-widget-test-empty-widget-clears-populated-slot ()
+  "C15: when the widget *did* show a value and the user empties it,
+the slot must be cleared.  This is a real edit, not a render artifact."
+  (let* ((ecard-obj (ecard-widget-test--create-sample-ecard)))
+    (with-temp-buffer
+      (ecard-widget-create ecard-obj)
+      (let ((org-w (cdr (assq 'org ecard-widget--widgets))))
+        (when org-w (widget-value-set org-w "")))
+      (let ((saved (ecard-widget-get-value)))
+        (should-not (ecard-org saved))))))
+
 (provide 'ecard-widget-test)
 ;;; ecard-widget-test.el ends here
