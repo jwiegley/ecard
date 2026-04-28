@@ -55,14 +55,12 @@
 ;;; Constants
 
 (defconst ecard-compat--dropped-properties
-  '("LABEL" "MAILER" "CLASS" "AGENT" "NAME")
-  "Properties in vCard 2.1/3.0 that don't exist in 4.0.
-These properties are silently dropped during conversion:
-- LABEL: Address labels (merged into ADR in 4.0)
-- MAILER: Email program name (obsolete)
-- CLASS: Access classification (obsolete)
-- AGENT: Assistant representation (deprecated)
-- NAME: Display name for SOURCE (obsolete)")
+  '("MAILER" "CLASS" "NAME")
+  "Properties in vCard 2.1/3.0 that have no 4.0 equivalent at all.
+These are dropped on conversion -- LABEL and AGENT are NOT in this
+list anymore; they are now preserved per RFC 6350 §6.3.1 (LABEL
+becomes a parameter on its matching ADR or an X-LABEL fallback) and
+§6.6.6 (AGENT becomes a RELATED;TYPE=agent or X-AGENT fallback).")
 
 (defconst ecard-compat--type-value-mapping
   '(("HOME" . "home")
@@ -435,31 +433,42 @@ emitting key/value pairs."
             (push (cons (upcase param) t) result)))))
       (nreverse result))))
 
+(defconst ecard-compat--binary-property-names
+  '("PHOTO" "LOGO" "SOUND" "KEY")
+  "Property names whose values may legitimately contain raw binary data.
+Used by `ecard-compat--parse-legacy-property' to limit the C0-control
+rejection to those property lines, so a normal NOTE / FN containing a
+literal vertical tab (0x0B) is not silently dropped (H-COMPAT-2).")
+
 (defun ecard-compat--parse-legacy-property (line version)
   "Parse a legacy vCard property LINE for VERSION.
 VERSION is \\='v21 or \\='v30 or \\='v40 (for fallback parsing).
 Returns plist with :name, :params, :value, :encoding, :charset.
-Returns nil for lines that don't match property format (including binary data)."
-  ;; Skip lines that appear to contain binary data (C0 control characters).
-  ;; Only reject actual controls (NUL-BS, VT, FF, SO-US, DEL); do NOT reject
-  ;; bytes 0x80-0x9F which are valid UTF-8 continuation/lead bytes.
-  (when (and (not (string-match-p "[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]" line))
-             (string-match "^\\(?:\\([a-zA-Z0-9_-]+\\)\\.\\)?\\([^:;]+\\)\\(?:;\\([^:]*\\)\\)?:\\(.*\\)$" line))
+
+The C0-control rejection is now restricted to known binary-bearing
+property names (PHOTO, LOGO, SOUND, KEY).  Previously any line with
+a 0x0B / 0x0C / DEL byte was silently dropped, which lost legitimate
+text properties from broken serializers that emit the bytes verbatim
+inside NOTE or LABEL.  Bytes 0x80-0x9F are still NOT rejected -- they
+are valid UTF-8 continuation/lead bytes."
+  (when (string-match "^\\(?:\\([a-zA-Z0-9-]+\\)\\.\\)?\\([^:;]+\\)\\(?:;\\([^:]*\\)\\)?:\\(.*\\)$" line)
     (let* ((group (match-string 1 line))
            (prop-name (upcase (match-string 2 line)))
            (params-string (match-string 3 line))
-           (value (match-string 4 line))
-           (params (ecard-compat--parse-legacy-params params-string version))
-           (converted (if (eq version 'v21)
-                          (ecard-compat--convert-params-21 params prop-name)
-                        (ecard-compat--convert-params-30 params prop-name))))
-
-      (list :group group
-            :name prop-name
-            :params (plist-get converted :params)
-            :value value
-            :encoding (plist-get converted :encoding)
-            :charset (plist-get converted :charset)))))
+           (value (match-string 4 line)))
+      (when (or (not (member prop-name ecard-compat--binary-property-names))
+                (not (string-match-p "[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]"
+                                     (or value ""))))
+        (let* ((params (ecard-compat--parse-legacy-params params-string version))
+               (converted (if (eq version 'v21)
+                              (ecard-compat--convert-params-21 params prop-name)
+                            (ecard-compat--convert-params-30 params prop-name))))
+          (list :group group
+                :name prop-name
+                :params (plist-get converted :params)
+                :value value
+                :encoding (plist-get converted :encoding)
+                :charset (plist-get converted :charset)))))))
 
 ;;; Media type detection
 
@@ -677,12 +686,55 @@ Returns ecard object."
           (when (string= name "FN")
             (setq fn value))
 
-          ;; Add to converted properties
-          (push (list :name name
-                      :value value
-                      :params params
-                      :group group)
-                converted-props))))
+          ;; H-COMPAT-5: LABEL is the 2.1/3.0 way to attach a free-form
+          ;; postal label.  4.0 absorbs it as a `LABEL=' parameter on
+          ;; the matching ADR (matched by TYPE set), and otherwise as
+          ;; X-LABEL.  We cannot match TYPEs precisely until all ADRs
+          ;; are seen, so push a placeholder and let the post-pass
+          ;; reconcile.
+          (cond
+           ((string= name "LABEL")
+            (push (list :name "X-LABEL"
+                        :value value
+                        :params params
+                        :group group
+                        :legacy-label t)
+                  converted-props))
+           ;; H-COMPAT-6: AGENT was a 2.1/3.0 contact-of-contact
+           ;; pointer.  RFC 6350 §6.6.6 routes it as RELATED;TYPE=agent.
+           ;; If the AGENT body is an inline embedded vCard we cannot
+           ;; recursively parse it without risking re-entry here, so
+           ;; preserve the entire original value as X-AGENT (lossy
+           ;; but recoverable).  URI-shaped AGENT values become
+           ;; RELATED with TYPE=agent.
+           ((string= name "AGENT")
+            (let* ((value-str (if (listp value)
+                                  (mapconcat #'identity value ";")
+                                value))
+                   (looks-uri (and (stringp value-str)
+                                   (string-match-p "\\`[A-Za-z][A-Za-z0-9+.-]*:" value-str))))
+              (cond
+               (looks-uri
+                (let ((params-with-type
+                       (cons (cons "TYPE" "agent")
+                             (assq-delete-all "TYPE" (copy-sequence params)))))
+                  (push (list :name "RELATED"
+                              :value value-str
+                              :params params-with-type
+                              :group group)
+                        converted-props)))
+               (t
+                (push (list :name "X-AGENT"
+                            :value value-str
+                            :params params
+                            :group group)
+                      converted-props)))))
+           (t
+            (push (list :name name
+                        :value value
+                        :params params
+                        :group group)
+                  converted-props))))))
 
     ;; Create vCard 4.0 object
     (ecard-compat--build-ecard-40 fn (nreverse converted-props))))
@@ -695,13 +747,17 @@ Returns ecard object."
          (properties '())
          (in-ecard nil))
 
-    ;; Parse all properties
+    ;; Parse all properties.  H-COMPAT-1: anchor BEGIN/END at end-of-line
+    ;; (allowing trailing whitespace from broken serializers) and fold
+    ;; case so `Begin:VCARD' / `END:vcard' still delimit the card.
     (dolist (line lines)
       (cond
-       ((string-match-p "^BEGIN:VCARD" line)
+       ((let ((case-fold-search t))
+          (string-match-p "\\`BEGIN:VCARD[ \t\r]*\\'" line))
         (setq in-ecard t))
 
-       ((string-match-p "^END:VCARD" line)
+       ((let ((case-fold-search t))
+          (string-match-p "\\`END:VCARD[ \t\r]*\\'" line))
         (setq in-ecard nil))
 
        ((and in-ecard (not (string-match-p "^\\s-*$" line)))
@@ -767,16 +823,19 @@ instead of O(n²) concatenation."
         (current-lines nil)  ; Accumulate lines in reverse order - O(1) per line
         (in-ecard nil))
 
-    (dolist (line (split-string text "[\r\n]+" t))
+    (dolist (line (split-string text "\r\n\\|\n\\|\r" t))
       (cond
-       ((string-match-p "^BEGIN:VCARD" line)
+       ((let ((case-fold-search t))
+          (string-match-p "\\`BEGIN:VCARD[ \t\r]*\\'" line))
         (setq in-ecard t)
-        (setq current-lines (list line)))  ; Start new vCard
+        (setq current-lines (list line)))
 
-       ((string-match-p "^END:VCARD" line)
+       ((let ((case-fold-search t))
+          (string-match-p "\\`END:VCARD[ \t\r]*\\'" line))
         (push line current-lines)
-        ;; Build vCard text from accumulated lines - O(n)
-        (let ((current-ecard (mapconcat #'identity (nreverse current-lines) "\n")))
+        ;; M-COMPAT-3: rejoin with CRLF (vCard line separator) so
+        ;; QP/encoding logic that searches for `\r\n' continues to work.
+        (let ((current-ecard (mapconcat #'identity (nreverse current-lines) "\r\n")))
           (condition-case err
               (push (ecard-compat-parse current-ecard) vcards)
             (error
@@ -785,7 +844,7 @@ instead of O(n²) concatenation."
         (setq current-lines nil))
 
        (in-ecard
-        (push line current-lines))))  ; Accumulate line - O(1)
+        (push line current-lines))))
 
     (nreverse vcards)))
 

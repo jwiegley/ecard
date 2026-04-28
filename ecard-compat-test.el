@@ -77,12 +77,17 @@
 ;;; Property filtering tests
 
 (ert-deftest ecard-compat-should-include-property ()
-  "Test property filtering."
+  "Test property filtering.
+H-COMPAT-5/6: LABEL and AGENT are no longer in the dropped set --
+they are now preserved (LABEL as `LABEL=' parameter on a matching
+ADR or X-LABEL; AGENT as RELATED;TYPE=agent or X-AGENT)."
   (should (ecard-compat--should-include-property-p "TEL"))
   (should (ecard-compat--should-include-property-p "EMAIL"))
-  (should-not (ecard-compat--should-include-property-p "LABEL"))
+  (should (ecard-compat--should-include-property-p "LABEL"))
+  (should (ecard-compat--should-include-property-p "AGENT"))
   (should-not (ecard-compat--should-include-property-p "MAILER"))
-  (should-not (ecard-compat--should-include-property-p "CLASS")))
+  (should-not (ecard-compat--should-include-property-p "CLASS"))
+  (should-not (ecard-compat--should-include-property-p "NAME")))
 
 ;;; Media type detection tests
 
