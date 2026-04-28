@@ -1542,6 +1542,44 @@ collisions trigger the disambiguation."
       (should (string-match-p ":EMAIL_HOME: h@example.com" entry))
       (should-not (string-match-p "_2:" entry)))))
 
+;;; H-ORG-5: VCARD property is truthy/falsy, not just present/absent
+
+(ert-deftest ecard-org-test-vcard-nil-string-not-contact ()
+  "An entry with `:VCARD: nil' must not be considered a contact.
+Org always returns the property as a string, so the previous
+implementation accepted the literal text \"nil\" as truthy."
+  (ecard-org-test-with-temp-org-buffer
+   "* Not A Contact
+:PROPERTIES:
+:VCARD: nil
+:EMAIL: not@contact.com
+:END:
+"
+   (should-not (ecard-org--is-contact-p))))
+
+(ert-deftest ecard-org-test-vcard-false-string-not-contact ()
+  "Common falsy strings (`false', `no', `off', `0', empty) all disable
+the marker, regardless of case."
+  (dolist (val '("false" "FALSE" "No" "off" "0" ""))
+    (ecard-org-test-with-temp-org-buffer
+     (format "* X
+:PROPERTIES:
+:VCARD: %s
+:END:
+" val)
+     (should-not (ecard-org--is-contact-p)))))
+
+(ert-deftest ecard-org-test-vcard-truthy-still-contact ()
+  "Conventional truthy values still mark an entry as a contact."
+  (dolist (val '("t" "yes" "true" "1" "on" "anything-else"))
+    (ecard-org-test-with-temp-org-buffer
+     (format "* X
+:PROPERTIES:
+:VCARD: %s
+:END:
+" val)
+     (should (ecard-org--is-contact-p)))))
+
 ;;; H-ORG-1, H-ORG-2, M-ORG-3: Special-character escaping in Org output
 
 (ert-deftest ecard-org-test-escape-newlines-in-property-values ()

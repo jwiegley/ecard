@@ -156,13 +156,31 @@ When nil, entries with contact-like properties are auto-detected."
 
 ;;; Internal Helper Functions
 
+(defun ecard-org--vcard-property-truthy-p ()
+  "Return non-nil if the current entry has a truthy `:VCARD:' property.
+The Org property store always returns a string when a property is
+set, so a literal `:VCARD: nil' (or `false', `no', `off', `0', or
+the empty string) registered as truthy under the previous
+implementation.  This helper interprets the value the same way most
+configuration languages do, so that explicitly disabling the marker
+keeps the entry out of the contact set."
+  (when-let ((v (org-entry-get nil "VCARD")))
+    (let ((trimmed (string-trim v)))
+      (and (not (string-empty-p trimmed))
+           (not (member (downcase trimmed)
+                        '("nil" "false" "no" "off" "0")))))))
+
 (defun ecard-org--is-contact-p ()
   "Return t if current Org entry is a contact.
 Checks for explicit VCARD property or uses auto-detection based
-on `ecard-org-require-ecard-property'."
+on `ecard-org-require-ecard-property'.
+
+The VCARD property is interpreted truthy/falsy: a literal `:VCARD:
+nil', `:VCARD: false', `:VCARD: 0', or an empty value disables the
+marker (H-ORG-5)."
   (if ecard-org-require-ecard-property
-      (org-entry-get nil "VCARD")
-    (or (org-entry-get nil "VCARD")
+      (ecard-org--vcard-property-truthy-p)
+    (or (ecard-org--vcard-property-truthy-p)
         (ecard-org--looks-like-contact-p))))
 
 (defun ecard-org--looks-like-contact-p ()
