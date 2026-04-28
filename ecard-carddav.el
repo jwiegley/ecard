@@ -640,23 +640,80 @@ Returns response buffer or signals `ecard-carddav-http-error'."
 (defun ecard-carddav-discover-principal (server)
   "Discover principal URL for SERVER.
 Updates SERVER object with principal-url.
-Returns SERVER."
+Returns SERVER.
+
+Per RFC 6764 §6.5, /.well-known/carddav is a bootstrap pointer:
+the server SHOULD respond to GET (or PROPFIND) on it with a 301
+or 302 whose Location header names the actual CardDAV root, and
+THEN the client PROPFINDs that resolved location for
+`current-user-principal'.  Some real-world deployments (Google,
+Apple iCloud, FastMail) hard-fail without this two-step --
+PROPFIND directly against /.well-known/carddav returns 404 or
+405 because the well-known path itself isn't a WebDAV resource.
+
+This implementation now performs an initial PROPFIND against the
+well-known URL, follows a 301/302 Location to the resolved root,
+and PROPFINDs THAT for current-user-principal.  If
+`principal-url' is already set on SERVER (caller pre-configured
+it, e.g. from a stored discovery result), discovery is a no-op."
+  (if (oref server principal-url)
+      server
+    (ecard-carddav--discover-principal-internal server)))
+
+(defun ecard-carddav--discover-principal-internal (server)
+  "Internal helper for `ecard-carddav-discover-principal'.
+Implements the RFC 6764 two-step well-known/redirect dance."
   (let* ((url (oref server url))
          (auth (ecard-carddav--get-auth server))
          (well-known-url (concat url "/.well-known/carddav"))
-         (buffer (ecard-carddav--request-with-retry "PROPFIND" well-known-url auth
-                                                    (ecard-carddav--propfind-body
-                                                     `(("current-user-principal" . ,ecard-carddav-ns-dav)))
-                                                    "application/xml; charset=utf-8"
-                                                    '(("Depth" . "0")))))
+         (probe (ecard-carddav--request-with-retry
+                 "PROPFIND" well-known-url auth
+                 (ecard-carddav--propfind-body
+                  `(("current-user-principal" . ,ecard-carddav-ns-dav)))
+                 "application/xml; charset=utf-8"
+                 '(("Depth" . "0"))))
+         (probe-status (ecard-carddav--get-http-status probe))
+         (resolved-url nil))
     (unwind-protect
-        (let* ((status (ecard-carddav--get-http-status buffer))
-               (xml (when (and status (= status 207))
-                      (ecard-carddav--parse-xml-response buffer))))
-          (when xml
-            (let ((principal (ecard-carddav--extract-principal-url xml url)))
-              (oset server principal-url principal))))
-      (kill-buffer buffer))
+        (cond
+         ;; 301/302 redirect: follow Location to resolved root, then
+         ;; re-issue PROPFIND.
+         ((and probe-status (memq probe-status '(301 302 307 308)))
+          (let ((location (ecard-carddav--get-http-header probe "Location")))
+            (when location
+              (setq resolved-url
+                    (if (string-prefix-p "http" location)
+                        location
+                      (ecard-carddav--resolve-url location url))))))
+         ;; Already returned 207 directly -- some servers (the mock,
+         ;; Radicale) skip the redirect dance and answer the PROPFIND
+         ;; on /.well-known/carddav itself.  Use that response.
+         ((and probe-status (= probe-status 207))
+          (let ((xml (ecard-carddav--parse-xml-response probe)))
+            (when xml
+              (let ((principal (ecard-carddav--extract-principal-url xml url)))
+                (oset server principal-url principal))))))
+      (kill-buffer probe))
+
+    ;; Second PROPFIND against the resolved root (only if we
+    ;; followed a redirect AND we haven't already set principal-url
+    ;; from a direct 207 above).
+    (when (and resolved-url (not (oref server principal-url)))
+      (let ((buffer (ecard-carddav--request-with-retry
+                     "PROPFIND" resolved-url auth
+                     (ecard-carddav--propfind-body
+                      `(("current-user-principal" . ,ecard-carddav-ns-dav)))
+                     "application/xml; charset=utf-8"
+                     '(("Depth" . "0")))))
+        (unwind-protect
+            (let* ((status (ecard-carddav--get-http-status buffer))
+                   (xml (when (and status (= status 207))
+                          (ecard-carddav--parse-xml-response buffer))))
+              (when xml
+                (let ((principal (ecard-carddav--extract-principal-url
+                                  xml resolved-url)))
+                  (oset server principal-url principal))))
+          (kill-buffer buffer))))
     server))
 
 (defun ecard-carddav--extract-principal-url (xml base-url)

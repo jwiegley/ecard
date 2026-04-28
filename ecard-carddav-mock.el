@@ -95,7 +95,16 @@
             :initarg :next-sync-token
             :initform 1
             :type integer
-            :documentation "Next sync-token number to assign."))
+            :documentation "Next sync-token number to assign.")
+           (well-known-redirect
+            :initarg :well-known-redirect
+            :initform nil
+            :type boolean
+            :documentation "If non-nil, /.well-known/carddav returns a 301
+redirect to `principal-path' instead of answering PROPFIND directly.
+RFC 6764 §6.5 prescribes the redirect form; the lenient direct-answer
+form is what previous mock versions did and is convenient for
+back-compat tests but does not exercise client redirect handling."))
           "Mock CardDAV server for testing.")
 
 (defclass ecard-carddav-mock-addressbook ()
@@ -266,21 +275,37 @@ Returns parsed XML s-expression."
       (ecard-carddav-mock--propfind-addressbook mock path depth)))))
 
 (defun ecard-carddav-mock--propfind-principal (mock)
-  "Handle principal discovery PROPFIND for MOCK server."
-  (let* ((base-url (oref mock base-url))
-         (principal-path (oref mock principal-path))
-         (principal-url (concat base-url principal-path))
-         (response (ecard-carddav-mock--make-response
-                    "/.well-known/carddav"
-                    (ecard-carddav-mock--make-propstat
-                     `((current-user-principal nil
-                                               (href nil ,principal-url)))))))
-    (list :status 207
-          :headers '(("Content-Type" . "application/xml; charset=utf-8"))
-          :body (ecard-carddav-mock--make-multistatus (list response)))))
+  "Handle principal discovery PROPFIND for MOCK server.
+If `well-known-redirect' is non-nil, emit 301 with Location pointing
+at the principal path (RFC 6764 §6.5).  Otherwise answer the
+PROPFIND directly with a 207 -- the legacy lenient form."
+  (if (oref mock well-known-redirect)
+      (let* ((base-url (oref mock base-url))
+             (principal-path (oref mock principal-path))
+             (target (concat base-url principal-path)))
+        (list :status 301
+              :headers `(("Location" . ,target)
+                         ("Content-Type" . "text/plain; charset=utf-8"))
+              :body "Moved Permanently"))
+    (let* ((base-url (oref mock base-url))
+           (principal-path (oref mock principal-path))
+           (principal-url (concat base-url principal-path))
+           (response (ecard-carddav-mock--make-response
+                      "/.well-known/carddav"
+                      (ecard-carddav-mock--make-propstat
+                       `((current-user-principal nil
+                                                 (href nil ,principal-url)))))))
+      (list :status 207
+            :headers '(("Content-Type" . "application/xml; charset=utf-8"))
+            :body (ecard-carddav-mock--make-multistatus (list response))))))
 
 (defun ecard-carddav-mock--propfind-principal-props (mock)
-  "Handle principal properties PROPFIND for MOCK server."
+  "Handle principal properties PROPFIND for MOCK server.
+Returns BOTH `current-user-principal' (the principal points to
+itself) AND `addressbook-home-set' so a single PROPFIND at the
+principal path can satisfy either kind of discovery query.  Real
+servers gate the prop-set on what the client asked for, but the
+fixture is permissive on purpose: the client filters by tag."
   (let* ((base-url (oref mock base-url))
          (home-path (oref mock addressbook-home-path))
          (home-url (concat base-url home-path))
@@ -288,7 +313,9 @@ Returns parsed XML s-expression."
          (response (ecard-carddav-mock--make-response
                     principal-url
                     (ecard-carddav-mock--make-propstat
-                     `((C:addressbook-home-set nil
+                     `((current-user-principal nil
+                                               (href nil ,principal-url))
+                       (C:addressbook-home-set nil
                                                (href nil ,home-url)))))))
     (list :status 207
           :headers '(("Content-Type" . "application/xml; charset=utf-8"))
@@ -652,6 +679,8 @@ RFC 6352 §6.3.2 the create-only sentinel)."
                         (pcase status
                           (200 "OK")
                           (201 "Created")
+                          (301 "Moved Permanently")
+                          (302 "Found")
                           (204 "No Content")
                           (207 "Multi-Status")
                           (400 "Bad Request")

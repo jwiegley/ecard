@@ -1006,6 +1006,43 @@ sync thinks the addressbook is caught up."
                         :type 'ecard-carddav-http-error)))
     (ecard-carddav-test--teardown)))
 
+(ert-deftest ecard-carddav-test-h3-discover-principal-follows-301 ()
+  "H-CARDDAV-3: when the server is RFC 6764 §6.5 conformant and
+returns 301 from /.well-known/carddav, the client must follow the
+Location header and PROPFIND the resolved root.  We toggle the
+mock into redirect mode and assert that discovery still produces
+the principal-url -- i.e. the second PROPFIND was actually issued."
+  (ecard-carddav-test--setup)
+  (unwind-protect
+      (let* ((auth (ecard-carddav-auth-basic-create
+                    :username "user" :password "pass"))
+             (server (ecard-carddav-server-create
+                      :url "https://test.example.com" :auth auth)))
+        ;; Switch the mock into redirect mode for this test.
+        (oset ecard-carddav-test--mock-server well-known-redirect t)
+        (ecard-carddav-discover-principal server)
+        (should (string= (oref server principal-url)
+                         "https://test.example.com/principals/user/")))
+    (ecard-carddav-test--teardown)))
+
+(ert-deftest ecard-carddav-test-h3-discover-principal-noop-if-set ()
+  "H-CARDDAV-3: if the caller pre-configured `principal-url' on the
+server (e.g. loaded from a saved discovery), `discover-principal'
+must short-circuit and NOT issue any HTTP request."
+  (ecard-carddav-test--setup)
+  (unwind-protect
+      (let* ((auth (ecard-carddav-auth-basic-create
+                    :username "user" :password "pass"))
+             (server (ecard-carddav-server-create
+                      :url "https://test.example.com" :auth auth)))
+        (oset server principal-url "https://test.example.com/preset/")
+        (setq ecard-carddav-mock--request-log nil)
+        (ecard-carddav-discover-principal server)
+        (should (string= (oref server principal-url)
+                         "https://test.example.com/preset/"))
+        (should (null ecard-carddav-mock--request-log)))
+    (ecard-carddav-test--teardown)))
+
 (ert-deftest ecard-carddav-test-h17-empty-addressbook-returns-nil ()
   "H-CARDDAV-17 (counter-positive): a real, empty 207 response must
 still return nil without signaling, so we do not regress the
