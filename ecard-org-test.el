@@ -974,15 +974,17 @@ Org ID uses plain UUID, vCard UID has urn:uuid: prefix, round-trip preserves bot
       (should (string-match-p ":ORG: Company;Department;Division" org-entry)))))
 
 (ert-deftest ecard-org-test-reverse-mapping-email-to-org ()
-  "Test reverse mapping from vCard EMAIL to correct Org property."
+  "Test reverse mapping from vCard EMAIL to correct Org property.
+After H-ORG-3, the most-specific mapping wins, so EMAIL;TYPE=work
+should land on :EMAIL_WORK: rather than the catch-all :EMAIL:."
   (let ((vc (ecard-create :fn "Test")))
     ;; Add email with TYPE=work parameter
     (ecard-set-property vc 'email "work@example.com" '(("TYPE" . "work")))
     (let ((org-entry (ecard-org-ecard-to-entry vc 1)))
-      ;; NOTE: Current behavior - EMAIL with nil params matches ANY params
-      ;; So EMAIL (which is first in mappings) matches before EMAIL_WORK
-      ;; This could be improved by matching more specific mappings first
-      (should (string-match-p ":EMAIL: work@example.com" org-entry)))))
+      (should (string-match-p ":EMAIL_WORK: work@example.com" org-entry))
+      ;; Make sure the value did not also leak into the unparameterized
+      ;; :EMAIL: line (only one mapping per property).
+      (should-not (string-match-p ":EMAIL: work@example.com" org-entry)))))
 
 (ert-deftest ecard-org-test-reverse-mapping-tel-to-mobile ()
   "Test reverse mapping from vCard TEL TYPE=cell to MOBILE."
@@ -1356,12 +1358,14 @@ END:VCARD"))
         (should (string= "Contact Two" (ecard-get-property-value (nth 1 vcards) 'fn)))
         (should (string= "Contact Three" (ecard-get-property-value (nth 2 vcards) 'fn)))
 
-        ;; Convert all to Org entries
+        ;; Convert all to Org entries.  After H-ORG-3, EMAIL;TYPE=WORK
+        ;; lands on :EMAIL_WORK: rather than the generic :EMAIL:, so
+        ;; assert the broader anchor `EMAIL' that matches both forms.
         (dolist (vc vcards)
           (let ((org-entry (ecard-org-ecard-to-entry vc 1)))
             (should (string-match-p "^\\*" org-entry))
             (should (string-match-p ":VCARD: t" org-entry))
-            (should (string-match-p ":EMAIL:" org-entry))))))))
+            (should (string-match-p ":EMAIL\\(?:_[A-Z]+\\)?:" org-entry))))))))
 
 (ert-deftest ecard-org-test-legacy-ecard-21-quoted-printable ()
   "Test vCard 2.1 with QUOTED-PRINTABLE encoding."
@@ -1459,6 +1463,84 @@ END:VCARD"))
                                (ecard-get-property-value vc2 'email)))
               (should (string= (ecard-get-property-value vc1 'title)
                                (ecard-get-property-value vc2 'title))))))))))
+
+;;; H-ORG-3: TYPE parameter set semantics + most-specific mapping wins
+
+(ert-deftest ecard-org-test-type-with-pref-still-matches ()
+  "EMAIL;TYPE=home,pref must still map to :EMAIL_HOME:.
+The previous string= comparison rejected any TYPE list that contained
+extra tokens such as PREF; H-ORG-3 switches to set semantics so the
+mapping survives."
+  (let ((vc (ecard-create :fn "Pref Test")))
+    (ecard-set-property vc 'email "h@example.com" '(("TYPE" . "home,pref")))
+    (let ((entry (ecard-org-ecard-to-entry vc 1)))
+      (should (string-match-p ":EMAIL_HOME: h@example.com" entry))
+      (should-not (string-match-p ":EMAIL: h@example.com" entry)))))
+
+(ert-deftest ecard-org-test-type-with-extra-tokens-and-mixed-case ()
+  "TYPE matching is set-based and case-insensitive.
+TYPE=Pref,WORK,foo must still satisfy a target that asks for `work'."
+  (let ((vc (ecard-create :fn "Mixed Case")))
+    (ecard-set-property vc 'email "w@example.com"
+                        '(("TYPE" . "Pref,WORK,foo")))
+    (let ((entry (ecard-org-ecard-to-entry vc 1)))
+      (should (string-match-p ":EMAIL_WORK: w@example.com" entry)))))
+
+(ert-deftest ecard-org-test-type-multi-token-prefers-most-specific ()
+  "TEL;TYPE=work,voice should pick PHONE_WORK, not the more general PHONE.
+Both PHONE (TYPE=voice) and PHONE_WORK (TYPE=work,voice) match the
+input; the two-token mapping must win on specificity."
+  (let ((vc (ecard-create :fn "Specific")))
+    (ecard-set-property vc 'tel "+1-555-1234"
+                        '(("TYPE" . "work,voice")))
+    (let ((entry (ecard-org-ecard-to-entry vc 1)))
+      (should (string-match-p ":PHONE_WORK: " entry))
+      (should-not (string-match-p ":PHONE: " entry)))))
+
+(ert-deftest ecard-org-test-untyped-falls-back-to-generic ()
+  "An EMAIL with no TYPE parameter must still map to the catch-all.
+The catch-all has nil target params, which now scores lowest, so it
+only wins when no parameterized mapping satisfies its constraints."
+  (let ((vc (ecard-create :fn "Plain")))
+    (ecard-set-property vc 'email "plain@example.com" nil)
+    (let ((entry (ecard-org-ecard-to-entry vc 1)))
+      (should (string-match-p ":EMAIL: plain@example.com" entry)))))
+
+;;; H-ORG-4: multi-value collisions get numbered suffixes
+
+(ert-deftest ecard-org-test-multiple-emails-with-same-type ()
+  "Two EMAIL;TYPE=work entries must both survive in the Org drawer.
+The second occurrence should be emitted as :EMAIL_WORK_2: so the Org
+property parser does not silently drop it."
+  (let ((vc (ecard-create :fn "Two Works")))
+    (ecard-add-property vc 'email "first@work.com" '(("TYPE" . "work")))
+    (ecard-add-property vc 'email "second@work.com" '(("TYPE" . "work")))
+    (let ((entry (ecard-org-ecard-to-entry vc 1)))
+      (should (string-match-p ":EMAIL_WORK: first@work.com" entry))
+      (should (string-match-p ":EMAIL_WORK_2: second@work.com" entry)))))
+
+(ert-deftest ecard-org-test-three-emails-with-same-type ()
+  "A third collision should produce _3, not yet another duplicate."
+  (let ((vc (ecard-create :fn "Three Works")))
+    (ecard-add-property vc 'email "a@work.com" '(("TYPE" . "work")))
+    (ecard-add-property vc 'email "b@work.com" '(("TYPE" . "work")))
+    (ecard-add-property vc 'email "c@work.com" '(("TYPE" . "work")))
+    (let ((entry (ecard-org-ecard-to-entry vc 1)))
+      (should (string-match-p ":EMAIL_WORK: a@work.com" entry))
+      (should (string-match-p ":EMAIL_WORK_2: b@work.com" entry))
+      (should (string-match-p ":EMAIL_WORK_3: c@work.com" entry)))))
+
+(ert-deftest ecard-org-test-mixed-types-no-spurious-suffix ()
+  "Different mappings should not collide.
+A WORK email and a HOME email must not produce _2 - only same-key
+collisions trigger the disambiguation."
+  (let ((vc (ecard-create :fn "Two Distinct")))
+    (ecard-add-property vc 'email "w@example.com" '(("TYPE" . "work")))
+    (ecard-add-property vc 'email "h@example.com" '(("TYPE" . "home")))
+    (let ((entry (ecard-org-ecard-to-entry vc 1)))
+      (should (string-match-p ":EMAIL_WORK: w@example.com" entry))
+      (should (string-match-p ":EMAIL_HOME: h@example.com" entry))
+      (should-not (string-match-p "_2:" entry)))))
 
 ;;; H-ORG-1, H-ORG-2, M-ORG-3: Special-character escaping in Org output
 

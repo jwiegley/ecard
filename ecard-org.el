@@ -173,28 +173,85 @@ Used for auto-detection when `ecard-org-require-ecard-property' is nil."
                 (assoc (car mapping) properties))
               ecard-org-property-mappings)))
 
+(defun ecard-org--type-values (s)
+  "Split a comma-separated TYPE parameter string S into a token set.
+Returns a list of lower-cased token strings, with empty/whitespace
+entries removed.  Tokens are returned without any implied ordering."
+  (mapcar #'downcase
+          (split-string (or s "") "[ \t]*,[ \t]*" t "[ \t]+")))
+
 (defun ecard-org--params-match-p (params target-params)
-  "Return t if PARAMS match TARGET-PARAMS.
-Both are alists of parameter name to value.
-TARGET-PARAMS may be nil to match any parameters."
+  "Return t if PARAMS satisfy every constraint in TARGET-PARAMS.
+Both are alists of parameter name to value.  A nil TARGET-PARAMS
+matches any input.
+
+Matching is per-parameter:
+
+  * If the target parameter is named \"TYPE\", actual and target
+    values are split on `,' and compared as sets.  All target tokens
+    must appear in the actual TYPE list, but extra tokens such as
+    PREF do not block a match.  This avoids the previous failure
+    mode where vCard `EMAIL;TYPE=home,pref' silently failed every
+    mapping.
+
+  * Otherwise the actual value must equal the target value
+    case-insensitively."
   (if (null target-params)
       t
-    (cl-every (lambda (target-pair)
-                (let ((param-name (car target-pair))
-                      (target-value (cdr target-pair)))
-                  (let ((actual-value (cdr (assoc param-name params))))
-                    (and actual-value
-                         (string= (downcase actual-value)
-                                  (downcase target-value))))))
-              target-params)))
+    (cl-every
+     (lambda (target-pair)
+       (let* ((param-name (car target-pair))
+              (target-value (cdr target-pair))
+              (actual-value (cdr (assoc param-name params))))
+         (cond
+          ((null actual-value) nil)
+          ((and (stringp param-name)
+                (string-equal (upcase param-name) "TYPE"))
+           (let ((target-tokens (ecard-org--type-values target-value))
+                 (actual-tokens (ecard-org--type-values actual-value)))
+             (cl-every (lambda (tok) (member tok actual-tokens))
+                       target-tokens)))
+          (t
+           (string= (downcase actual-value)
+                    (downcase target-value))))))
+     target-params)))
+
+(defun ecard-org--mapping-specificity (target-params)
+  "Return a numeric specificity score for TARGET-PARAMS.
+A nil target (the catch-all mapping) scores 0, so a more specific
+match always beats a generic fallback.  Otherwise the score is the
+number of TYPE tokens plus the number of non-TYPE constraints."
+  (if (null target-params)
+      0
+    (apply
+     #'+
+     (mapcar
+      (lambda (pair)
+        (cond
+         ((and (stringp (car pair))
+               (string-equal (upcase (car pair)) "TYPE"))
+          (max 1 (length (ecard-org--type-values (cdr pair)))))
+         (t 1)))
+      target-params))))
 
 (defun ecard-org--find-org-prop-for-ecard-prop (ecard-slot params)
   "Find Org property name for VCARD-SLOT with PARAMS.
-Returns the first matching Org property name from mappings."
-  (cl-loop for (org-prop slot target-params) in ecard-org-property-mappings
-           when (and (eq slot ecard-slot)
-                     (ecard-org--params-match-p params target-params))
-           return org-prop))
+Returns the most specific matching Org property name.  Specificity
+is defined by `ecard-org--mapping-specificity': mappings that
+constrain more parameters or more TYPE tokens beat mappings that
+constrain fewer.  Ties are broken by the order in which mappings
+appear in `ecard-org-property-mappings'.  Returns nil when no
+mapping matches."
+  (let ((best nil)
+        (best-score -1))
+    (cl-loop for (org-prop slot target-params) in ecard-org-property-mappings
+             when (and (eq slot ecard-slot)
+                       (ecard-org--params-match-p params target-params))
+             do (let ((score (ecard-org--mapping-specificity target-params)))
+                  (when (> score best-score)
+                    (setq best org-prop
+                          best-score score))))
+    best))
 
 (defun ecard-org--format-ecard-value (value ecard-slot)
   "Format VALUE for vCard property VCARD-SLOT.
@@ -250,6 +307,20 @@ Used for efficient vCard to Org conversion."
             (push (cons org-prop params) (cdr existing))
           (push (cons ecard-slot (list (cons org-prop params))) result))))
     result))
+
+(defun ecard-org--unique-prop-name (base used-counts)
+  "Return a unique Org property name based on BASE.
+USED-COUNTS is a hash table mapping already-emitted base names to
+the number of times they have appeared.  The first occurrence of
+BASE returns BASE unchanged; subsequent occurrences become BASE_2,
+BASE_3, ... so that no two `:KEY:' lines collide and
+`org-entry-get' (which only returns the first match) does not lose
+the trailing values.  USED-COUNTS is mutated as a side effect."
+  (let* ((current (gethash base used-counts 0))
+         (name (if (zerop current) base
+                 (format "%s_%d" base (1+ current)))))
+    (puthash base (1+ current) used-counts)
+    name))
 
 (defun ecard-org--escape-prop-value (s)
   "Escape S for safe placement on a single Org `:KEY: VALUE' line.
@@ -414,8 +485,13 @@ Example:
     (when-let ((n (ecard-get-property-value vc 'n)))
       (push (cons "N" (mapconcat #'identity n ";")) properties))
 
-    ;; Build reverse mapping for efficiency
-    (let ((reverse-mappings (ecard-org--get-reverse-mappings)))
+    ;; Build reverse mapping for efficiency.  Track how many times we
+    ;; have already emitted each Org property name so collisions
+    ;; (e.g. multiple EMAIL;TYPE=work entries) become EMAIL_WORK,
+    ;; EMAIL_WORK_2, ... instead of duplicating a key the Org parser
+    ;; would silently dedupe to the first.
+    (let ((reverse-mappings (ecard-org--get-reverse-mappings))
+          (used-counts (make-hash-table :test 'equal)))
 
       ;; Process each vCard slot
       (dolist (slot-mappings reverse-mappings)
@@ -431,13 +507,15 @@ Example:
 
               (if org-prop
                   ;; Mapped property
-                  (let ((formatted-value (ecard-org--format-ecard-value value ecard-slot)))
-                    (push (cons org-prop formatted-value) properties))
+                  (let* ((formatted-value (ecard-org--format-ecard-value value ecard-slot))
+                         (final-prop (ecard-org--unique-prop-name org-prop used-counts)))
+                    (push (cons final-prop formatted-value) properties))
                 ;; Unmapped property
                 (when ecard-org-import-unmapped-properties
                   (let* ((prop-name (upcase (symbol-name ecard-slot)))
-                         (formatted-value (ecard-org--format-ecard-value value ecard-slot)))
-                    (push (cons prop-name formatted-value) properties)))))))))
+                         (formatted-value (ecard-org--format-ecard-value value ecard-slot))
+                         (final-prop (ecard-org--unique-prop-name prop-name used-counts)))
+                    (push (cons final-prop formatted-value) properties)))))))))
 
     ;; Format as Org entry.  Sanitize the heading so wild FN values
     ;; (containing newlines or leading asterisks) cannot break the
