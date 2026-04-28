@@ -521,8 +521,19 @@ CONTENT-TYPE is optional Content-Type header.
 HEADERS is optional alist of additional headers.
 Returns response buffer.
 
-Uses with-timeout to ensure request doesn't hang indefinitely,
-even if DNS, TCP, or TLS operations block outside url.el's control.
+The request honors `ecard-carddav-timeout' via the dedicated TIMEOUT
+argument of `url-retrieve-synchronously'; we previously also wrapped
+the call in `with-timeout', but that arrangement could leak the
+` *http*' work buffer when the outer timer fired before the inner
+HTTP machinery returned control (H-CARDDAV-9): the timer signaled an
+error, the staked-out buffer-pointer was never installed, and the
+buffer accumulated forever in `(buffer-list)'.  Now we let url.el's
+own timeout do the cancelling, then run a defensive sweep in
+`unwind-protect' that kills any ` *http*' buffer pointing at our URL
+that nobody else still has a handle to.  This keeps the success path
+identical to before -- the returned buffer survives because the
+caller's `unwind-protect' kills it when it is done -- while ensuring
+no work buffer survives a timeout, network error, or signal.
 
 The request is guarded by `ecard-carddav--assert-secure-url' (refuses
 plaintext) and runs with `gnutls-verify-error' bound to t and
@@ -530,29 +541,47 @@ plaintext) and runs with `gnutls-verify-error' bound to t and
 expired certificate causes a hard failure rather than a silent
 warning even on Emacs builds where the global default is permissive."
   (ecard-carddav--assert-secure-url url)
-  (with-timeout (ecard-carddav-timeout
-                 (signal 'ecard-carddav-http-error
-                         (list "Request timeout after" ecard-carddav-timeout "seconds" url)))
-    (let* ((url-request-method method)
-           (url-request-extra-headers
-            (append
-             (list (cons "User-Agent" ecard-carddav-user-agent))
-             (when auth
-               (list (cons "Authorization" (ecard-carddav-auth-get-header auth))))
-             (when content-type
-               (list (cons "Content-Type" content-type)))
-             headers))
-           (url-request-data
-            (when body
-              (if (multibyte-string-p body)
-                  (encode-coding-string body 'utf-8)
-                body)))
-           (url-http-attempt-keepalives nil)
-           (url-show-status nil)
-           (url-request-noninteractive t)
-           (gnutls-verify-error t)
-           (network-security-level 'high))
-      (url-retrieve-synchronously url t nil ecard-carddav-timeout))))
+  (let* ((url-request-method method)
+         (url-request-extra-headers
+          (append
+           (list (cons "User-Agent" ecard-carddav-user-agent))
+           (when auth
+             (list (cons "Authorization" (ecard-carddav-auth-get-header auth))))
+           (when content-type
+             (list (cons "Content-Type" content-type)))
+           headers))
+         (url-request-data
+          (when body
+            (if (multibyte-string-p body)
+                (encode-coding-string body 'utf-8)
+              body)))
+         (url-http-attempt-keepalives nil)
+         (url-show-status nil)
+         (url-request-noninteractive t)
+         (gnutls-verify-error t)
+         (network-security-level 'high)
+         (response-buffer nil)
+         (pre-buffers (buffer-list)))
+    (unwind-protect
+        (progn
+          (setq response-buffer
+                (url-retrieve-synchronously
+                 url t nil ecard-carddav-timeout))
+          (unless response-buffer
+            (signal 'ecard-carddav-http-error
+                    (list "Request timeout or transport failure" url)))
+          response-buffer)
+      ;; If we did not return a buffer (timeout/abort/signal), sweep
+      ;; any new ` *http*' work buffer that url.el may have created
+      ;; for this request so it does not linger.  We only kill
+      ;; buffers that were not present when we entered the function
+      ;; and are not the one we are about to return.
+      (unless response-buffer
+        (dolist (b (buffer-list))
+          (when (and (not (memq b pre-buffers))
+                     (string-match-p "\\` \\*http"
+                                     (or (buffer-name b) "")))
+            (ignore-errors (kill-buffer b))))))))
 
 (defun ecard-carddav--request-with-retry (method url auth &optional body content-type headers)
   "Make HTTP request with automatic retry on failure.

@@ -954,5 +954,29 @@ caught at test time."
   ;; The error condition still resolves under its original name.
   (should (get 'ecard-carddav-sync-conflict 'error-conditions)))
 
+(ert-deftest ecard-carddav-test-h9-no-buffer-leak-on-timeout ()
+  "H-CARDDAV-9: a transport failure must not leak ` *http*' buffers.
+We simulate a timeout by overriding `url-retrieve-synchronously' to
+return nil after creating a sentinel ` *http test-leak*' buffer in
+the same shape `url.el' would create.  The function must signal
+`ecard-carddav-http-error' AND kill the sentinel buffer."
+  (let ((sentinel-name " *http test-leak*"))
+    ;; Make sure no leftover from a previous run.
+    (when (get-buffer sentinel-name)
+      (kill-buffer sentinel-name))
+    (cl-letf (((symbol-function 'url-retrieve-synchronously)
+               (lambda (&rest _ignore)
+                 ;; Mimic url.el behaviour on timeout: a work buffer
+                 ;; gets created, then nil is returned.
+                 (generate-new-buffer sentinel-name)
+                 nil)))
+      (let ((auth (ecard-carddav-auth-basic-create
+                   :username "u" :password "p"))
+            (ecard-carddav-allow-insecure t))
+        (should-error
+         (ecard-carddav--request "GET" "http://localhost:1/" auth)
+         :type 'ecard-carddav-http-error)))
+    (should-not (get-buffer sentinel-name))))
+
 (provide 'ecard-carddav-tests)
 ;;; ecard-carddav-tests.el ends here
