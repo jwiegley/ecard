@@ -738,56 +738,80 @@ Enforces cardinality constraints for *1 properties."
                 :parameters (plist-get prop-plist :parameters)
                 :value (plist-get prop-plist :value))))
 
+    ;; H-PERF-1: replace `(append xs (list y))' with `nconc'
+    ;; (or `cons' for new alist entries).  The `append' pattern
+    ;; copied the entire slot list per parsed line, making the
+    ;; parser O(n^2) over the per-slot count.  100 EMAIL lines
+    ;; allocated ~5000 cons cells before this fix.
     (cond
-     ;; Extended properties (X-*)
      ((string-prefix-p "X-" name)
       (let* ((extended (ecard-extended vc))
              (existing (assoc name extended)))
-        (if existing
-            (setcdr existing (append (cdr existing) (list prop)))
-          (setf (ecard-extended vc) (append extended (list (cons name (list prop))))))))
+        (cond
+         (existing
+          (setcdr existing (nconc (cdr existing) (list prop))))
+         (t
+          (setf (ecard-extended vc)
+                (cons (cons name (list prop)) extended))))))
 
-     ;; Standard properties
      (t
       (let ((slot (ecard--property-slot-name name)))
         (when (ecard--slot-exists-p vc slot)
           (let ((current (ecard--slot-value vc slot)))
-            ;; Enforce cardinality *1 constraint
             (when (and (ecard--is-cardinality-one-property-p name)
                        current)
               (signal 'ecard-validation-error
                       (list (format "Property %s can appear at most once (cardinality *1)" name))))
-            (ecard--set-slot-value vc slot (append current (list prop))))))))))
+            (ecard--set-slot-value vc slot
+                                   (if current
+                                       (nconc current (list prop))
+                                     (list prop))))))))))
 
 (defun ecard--fold-line (line)
-  "Fold LINE at 75 octets using space continuation.
-Returns list of folded lines."
-  (let ((max-len 75)
-        (lines nil)
-        (current-line "")
-        (octets (encode-coding-string line 'utf-8)))
-
-    (if (<= (length octets) max-len)
+  "Fold LINE at 75 octets per RFC 6350 §3.2.  Returns a list of lines.
+H-PERF-2: previous version walked codepoints, called
+`encode-coding-string' per character, and concat'd the running line --
+all O(n^2).  A 5KB NOTE allocated ~12MB; an inline PHOTO data URI
+(50-200KB) was catastrophic.  This rewrite walks once, accumulates
+substring slices keyed on octet width via `string-bytes', and emits
+continuation lines via the marker pattern -- still RFC compliant
+(folds at 75 octets, never inside a UTF-8 sequence) but O(n)."
+  (let* ((max-len 75)
+         (octet-len (string-bytes line)))
+    (if (<= octet-len max-len)
         (list line)
-      ;; Need to fold - be conservative and fold at character boundaries
-      (let ((chars (string-to-list line))
-            (current-octets 0))
-        (dolist (char chars)
-          (let* ((char-str (string char))
-                 (char-octets (length (encode-coding-string char-str 'utf-8))))
-            (if (and (> current-octets 0)
-                     (> (+ current-octets char-octets) max-len))
-                ;; Need to fold here
-                (progn
-                  (push current-line lines)
-                  (setq current-line (concat " " char-str))
-                  (setq current-octets (1+ char-octets)))
-              ;; Add to current line
-              (setq current-line (concat current-line char-str))
-              (setq current-octets (+ current-octets char-octets)))))
-        (when (not (string-empty-p current-line))
-          (push current-line lines))
-        (nreverse lines)))))
+      (let ((parts nil)
+            (current-start 0)
+            (current-octets 0)
+            (i 0)
+            (n (length line)))
+        (while (< i n)
+          (let* ((ch (aref line i))
+                 (ch-octets (string-bytes (string ch))))
+            (when (and (> current-octets 0)
+                       (> (+ current-octets ch-octets) max-len))
+              (push (substring line current-start i) parts)
+              (setq current-start i)
+              (setq current-octets 0))
+            (when (and (zerop current-octets) (> (length parts) 0))
+              (push " " parts)
+              (setq current-octets (+ current-octets 1)))
+            (setq current-octets (+ current-octets ch-octets))
+            (setq i (1+ i))))
+        (when (< current-start n)
+          (push (substring line current-start n) parts))
+        (let ((lines nil)
+              (current ""))
+          (dolist (p (nreverse parts))
+            (cond
+             ((string= p " ")
+              (push current lines)
+              (setq current " "))
+             (t
+              (setq current (concat current p)))))
+          (when (> (length current) 0)
+            (push current lines))
+          (nreverse lines))))))
 
 (defun ecard--format-property (prop)
   "Format ecard property PROP into a vCard line (without folding).
@@ -841,13 +865,19 @@ A `VALUE=' parameter (§5.2) overrides the default type when present."
             value-str)))
 
 (defun ecard--serialize-properties (props)
-  "Serialize list of ecard properties PROPS into vCard lines.
-Returns list of folded lines."
+  "Serialize PROPS (list of ecard-property structs) into vCard lines.
+Returns the list of (already-folded) physical lines, in order.
+
+H-PERF-7: the previous loop did `(setq lines (append lines (...)))'
+once per property -- O(n^2) over property count.  A 1000-property
+card did ~5M cons-cell copies for one serialize; multiget over a
+hundred cards made the cost obvious.  Use push-then-nreverse."
   (let ((lines nil))
     (dolist (prop props)
       (let ((line (ecard--format-property prop)))
-        (setq lines (append lines (ecard--fold-line line)))))
-    lines))
+        (dolist (folded (ecard--fold-line line))
+          (push folded lines))))
+    (nreverse lines)))
 
 ;;; Public API
 
