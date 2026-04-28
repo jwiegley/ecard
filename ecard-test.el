@@ -243,15 +243,18 @@ END:VCARD"
     (should (string-match-p "END:VCARD" serialized))))
 
 (ert-deftest ecard-serialize-escaping-test ()
-  "Test that serialization properly escapes special characters."
+  "Serialization must escape only the characters RFC 6350 §3.4
+specifies for the TEXT type: backslash, comma, and newline.  An
+unescaped `;' inside a TEXT value (FN, NOTE, EMAIL, ...) is REQUIRED
+because the §3.4 ABNF for `text' does not include `\\;'.  An escaped
+`;' inside a structured (compound) value's *component* IS expected,
+but the test corpus has no such embedded semicolons -- so the
+correct assertion is the absence of `\\;' anywhere in the output."
   (let* ((vc (ecard-parse ecard-test-complex))
          (serialized (ecard-serialize vc)))
-    ;; Check that newlines are escaped as \n
     (should (string-match-p "\\\\n" serialized))
-    ;; Check that commas are escaped as \,
     (should (string-match-p "\\\\," serialized))
-    ;; Check that semicolons are escaped as \;
-    (should (string-match-p "\\\\;" serialized))))
+    (should-not (string-match-p "\\\\;" serialized))))
 
 (ert-deftest ecard-round-trip-test ()
   "Test that parse -> serialize -> parse produces same result."
@@ -2088,6 +2091,54 @@ Regression test for bug where such lines caused 'Invalid property line' errors."
     ;; Now test that we don't crash on whitespace-only lines
     ;; (The fix skips whitespace-only lines in the parse loop)
     (should (ecard-p (ecard-parse "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Test\r\n\r\nEMAIL:test@example.com\r\nEND:VCARD")))))
+
+;;; C2/C3 regression: serializer must escape only TEXT values
+
+(ert-deftest ecard-c2-uri-not-escaped ()
+  "C2: URL values are URI-typed and MUST NOT be backslash-escaped.
+A literal `,' in the URL would otherwise become `\\,' which is
+non-conforming per RFC 6350 §3.4 / RFC 3986."
+  (let* ((vc (ecard-create :fn "X"))
+         (_ (setf (ecard-url vc)
+                  (list (ecard-property
+                         :name "URL"
+                         :value "https://example.com/path,extra"))))
+         (text (ecard-serialize vc)))
+    (should (string-match-p "URL:https://example.com/path,extra" text))
+    (should-not (string-match-p "URL:.*\\\\," text))))
+
+(ert-deftest ecard-c2-bday-not-escaped ()
+  "C2: BDAY is DATE-AND-OR-TIME and is emitted verbatim."
+  (let* ((vc (ecard-create :fn "X"))
+         (_ (setf (ecard-bday vc)
+                  (list (ecard-property :name "BDAY" :value "19850615"))))
+         (text (ecard-serialize vc)))
+    (should (string-match-p "BDAY:19850615" text))
+    (should-not (string-match-p "BDAY:[^\r\n]*\\\\" text))))
+
+(ert-deftest ecard-c3-text-property-no-semicolon-escape ()
+  "C3: Plain TEXT values (FN, NOTE, EMAIL) must not escape `;'.
+The §3.4 TEXT ABNF does not include `\\;' as an escape; emitting
+`a\\;b' for a NOTE makes strict 4.0 readers reject the card."
+  (let* ((vc (ecard-create :fn "Plain ; FN"))
+         (_ (setf (ecard-note vc)
+                  (list (ecard-property
+                         :name "NOTE"
+                         :value "Free-form ; note"))))
+         (text (ecard-serialize vc)))
+    (should (string-match-p "FN:Plain ; FN" text))
+    (should (string-match-p "NOTE:Free-form ; note" text))))
+
+(ert-deftest ecard-c3-compound-property-escapes-semicolon-only-in-components ()
+  "C3: ADR is compound; `;' between components is unescaped, but
+a literal `;' inside a single ADR component IS escaped per §3.4."
+  (let* ((vc (ecard-create :fn "X"))
+         (_ (setf (ecard-adr vc)
+                  (list (ecard-property
+                         :name "ADR"
+                         :value '("" "Suite ;1" "123 Main" "City" "ST" "00000" "USA")))))
+         (text (ecard-serialize vc)))
+    (should (string-match-p "ADR:;Suite \\\\;1;123 Main;City;ST;00000;USA" text))))
 
 ;;; C1 regression: unfolding must follow RFC 6350 §3.2 exactly
 

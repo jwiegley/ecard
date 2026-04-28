@@ -412,15 +412,139 @@ Used for structured properties like N, ADR, ORG, GENDER."
     (push (ecard--unescape-value current) result)
     (nreverse result)))
 
-(defun ecard--escape-value (value)
-  "Escape vCard VALUE according to RFC 6350.
-Escapes newlines (\\n), backslashes (\\\\), commas (\\,), semicolons (\\;)."
+(defconst ecard--property-value-types
+  ;; Default value type per RFC 6350 §6.  Only the types relevant to
+  ;; serialization escape behavior are distinguished here:
+  ;;
+  ;;   text         - escape \\ , and \n; do NOT escape ; or :
+  ;;   text-list    - components are text-typed, joined with `,'
+  ;;   compound     - components are text-typed, joined with `;' (escape ; inside components)
+  ;;   uri          - emit raw, no backslash escapes (RFC 3986 reserved chars are intact)
+  ;;   date-and-or-time / timestamp - emit raw
+  ;;   integer      - emit raw
+  ;;   float        - emit raw (single value or `;'-joined pair, e.g. GEO components)
+  ;;   utc-offset   - emit raw
+  ;;   language-tag - emit raw
+  ;;   boolean      - emit raw (`TRUE'/`FALSE')
+  ;;
+  ;; The serializer's default for any unlisted property is `text', which
+  ;; matches the RFC's catch-all and preserves backwards compatibility.
+  '(("SOURCE"      . uri)
+    ("KIND"        . text)
+    ("XML"         . text)
+    ("FN"          . text)
+    ("N"           . compound)
+    ("NICKNAME"    . text-list)
+    ("PHOTO"       . uri)
+    ("BDAY"        . date-and-or-time)
+    ("ANNIVERSARY" . date-and-or-time)
+    ("DEATHDATE"   . date-and-or-time)
+    ("GENDER"      . compound)
+    ("ADR"         . compound)
+    ("TEL"         . uri-or-text)        ; URI by default if scheme present
+    ("EMAIL"       . text)
+    ("IMPP"        . uri)
+    ("LANG"        . language-tag)
+    ("TZ"          . text)               ; default TEXT; URI/UTC-OFFSET via VALUE=
+    ("GEO"         . uri)                ; "geo:lat,lon"
+    ("TITLE"       . text)
+    ("ROLE"        . text)
+    ("LOGO"        . uri)
+    ("ORG"         . compound)
+    ("MEMBER"      . uri)
+    ("RELATED"     . uri-or-text)
+    ("CATEGORIES"  . text-list)
+    ("NOTE"        . text)
+    ("PRODID"      . text)
+    ("REV"         . timestamp)
+    ("SOUND"       . uri)
+    ("UID"         . uri-or-text)        ; servers usually emit text/urn:uuid:
+    ("CLIENTPIDMAP" . compound)
+    ("URL"         . uri)
+    ("VERSION"     . text)
+    ("KEY"         . uri-or-text)
+    ("FBURL"       . uri)
+    ("CALADRURI"   . uri)
+    ("CALURI"      . uri))
+  "Default RFC 6350 §6 value-type for each property name.
+Used by the serializer to dispatch escape rules: only `text',
+`text-list', and `compound' values are subject to backslash escaping;
+other types are emitted verbatim.")
+
+(defun ecard--property-value-type (prop)
+  "Return the effective value type for ecard property PROP.
+Honors a `VALUE=' parameter (RFC 6350 §5.2) when present, falling back
+to the default type from `ecard--property-value-types', and finally to
+`text' so unknown properties round-trip safely."
+  (let* ((parameters (and (ecard-property-p prop) (ecard-property-parameters prop)))
+         (value-param (cdr (assoc "VALUE" parameters)))
+         (name (and (ecard-property-p prop)
+                    (upcase (or (ecard-property-name prop) "")))))
+    (cond
+     (value-param
+      ;; VALUE= overrides the default.  Map RFC names to internal symbols.
+      (let ((v (downcase (if (eq value-param t) "" value-param))))
+        (cond
+         ((or (string= v "uri") (string= v "uri-list")) 'uri)
+         ((string= v "text") 'text)
+         ((member v '("date" "time" "date-time" "date-and-or-time"
+                      "timestamp"))
+          'date-and-or-time)
+         ((string= v "integer") 'integer)
+         ((string= v "float") 'float)
+         ((string= v "boolean") 'boolean)
+         ((string= v "utc-offset") 'utc-offset)
+         ((string= v "language-tag") 'language-tag)
+         (t 'text))))
+     (t
+      (or (cdr (assoc name ecard--property-value-types))
+          'text)))))
+
+(defun ecard--escape-text (value)
+  "Backslash-escape a TEXT-typed VALUE per RFC 6350 §3.4.
+The TEXT ABNF (`text-char') escape set is exactly `\\\\', `\\,', and
+`\\n' (line-feed).  Semicolons MUST NOT be escaped in flat TEXT values;
+the previous unconditional escape produced output rejected by strict
+RFC 6350 readers.  CR is also encoded as `\\n' (RFC 6350 §3.4 maps any
+embedded line break to the `\\n' escape; bare CRs would otherwise
+collide with line folding)."
   (when value
     (setq value (replace-regexp-in-string "\\\\" "\\\\\\\\" value))
     (setq value (replace-regexp-in-string "\n" "\\\\n" value))
+    (setq value (replace-regexp-in-string "\r" "\\\\n" value))
     (setq value (replace-regexp-in-string "," "\\\\," value))
-    (setq value (replace-regexp-in-string ";" "\\\\;" value))
     value))
+
+(defun ecard--escape-component (value)
+  "Backslash-escape a TEXT component of a structured (compound) value.
+RFC 6350 §3.4 reserves `;' as the structured-value separator; inside
+each component, an embedded literal `;' must be escaped along with the
+TEXT escapes."
+  (when value
+    (let ((escaped (ecard--escape-text value)))
+      (replace-regexp-in-string ";" "\\\\;" escaped))))
+
+(defun ecard--escape-value (value)
+  "Backwards-compatible TEXT escaper.
+Uses the strict RFC 6350 TEXT rules (no semicolon escaping).  Older
+callers that expected the previous over-escaping behavior now produce
+RFC-conformant output instead.  Use `ecard--escape-component' for
+components of compound (N/ADR/ORG/GENDER) values."
+  (ecard--escape-text value))
+
+(defun ecard--format-scalar-value (prop value type)
+  "Format a single scalar VALUE for property PROP according to TYPE.
+TEXT-typed values get `ecard--escape-text' applied; URI/date/integer/
+float/boolean/timestamp/utc-offset/language-tag values are emitted
+verbatim, since RFC 6350 §3.4 forbids backslash escapes outside text
+values.  TYPE may be `uri-or-text', in which case scalar handling is
+treated as text (servers commonly emit `urn:uuid:' UIDs as TEXT;
+URIs without backslashes round-trip identically either way)."
+  (ignore prop)
+  (cond
+   ((null value) "")
+   ((memq type '(text uri-or-text)) (ecard--escape-text value))
+   (t value)))
 
 (defun ecard--split-parameters (param-string)
   "Split PARAM-STRING on semicolons, respecting quoted values.
@@ -694,20 +818,49 @@ Returns list of folded lines."
         (nreverse lines)))))
 
 (defun ecard--format-property (prop)
-  "Format ecard property PROP into vCard line (without folding).
-Returns formatted string."
+  "Format ecard property PROP into a vCard line (without folding).
+
+Dispatches on the property's value type per RFC 6350 §6 so that:
+
+* TEXT values get only the §3.4 escapes (`\\\\', `\\,', `\\n');
+* TEXT-LIST values join components with `,' applying TEXT escapes per
+  component (so a literal `,' inside one CATEGORIES entry survives);
+* COMPOUND values join components with `;' applying TEXT+`\\;' escapes
+  inside each component (matching the §3.4 rule that `;' is reserved
+  only as a component separator);
+* URI/date/timestamp/integer/float/utc-offset/boolean/language-tag
+  values are emitted verbatim, since the RFC explicitly forbids
+  escaping outside TEXT.
+
+A `VALUE=' parameter (§5.2) overrides the default type when present."
   (let* ((group (ecard-property-group prop))
          (name (ecard-property-name prop))
          (parameters (ecard-property-parameters prop))
          (value (ecard-property-value prop))
          (param-str (ecard--format-parameters parameters))
-         (value-str (if (listp value)
-                        ;; Text-list properties (CATEGORIES, NICKNAME) use comma separator
-                        (if (member name '("CATEGORIES" "NICKNAME"))
-                            (mapconcat #'ecard--escape-value value ",")
-                          ;; Structured properties (N, ADR, ORG, GENDER) use semicolon separator
-                          (mapconcat #'ecard--escape-value value ";"))
-                      (ecard--escape-value value))))
+         (type (ecard--property-value-type prop))
+         (value-str
+          (cond
+           ((null value) "")
+           ((listp value)
+            (cond
+             ((eq type 'text-list)
+              (mapconcat #'ecard--escape-text value ","))
+             ((eq type 'compound)
+              (mapconcat (lambda (component)
+                           (cond
+                            ((null component) "")
+                            ((listp component)
+                             ;; Sub-components inside a structured component
+                             ;; (e.g. ADR street array) join on `,' as TEXT.
+                             (mapconcat #'ecard--escape-text component ","))
+                            (t (ecard--escape-component component))))
+                         value ";"))
+             (t
+              ;; Unknown list type for a non-list-typed property:
+              ;; treat as compound to preserve original behavior.
+              (mapconcat #'ecard--escape-component value ";"))))
+           (t (ecard--format-scalar-value prop value type)))))
 
     (concat (if group (concat group ".") "")
             name
