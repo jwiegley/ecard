@@ -978,6 +978,38 @@ the same shape `url.el' would create.  The function must signal
          :type 'ecard-carddav-http-error)))
     (should-not (get-buffer sentinel-name))))
 
+(ert-deftest ecard-carddav-test-h4-auth-function-cached-within-ttl ()
+  "H-CARDDAV-4: function-typed `:auth' on a server is invoked once
+per TTL window, not per HTTP request.  Otherwise an interactive
+`read-passwd' callback or an `auth-source' query fires on every
+PROPFIND/PUT/REPORT during a sync.  We count invocations of a
+lambda-typed auth across multiple list-resources calls."
+  (ecard-carddav-test--setup)
+  (unwind-protect
+      (let* ((call-count 0)
+             (auth-fn (lambda ()
+                        (cl-incf call-count)
+                        (ecard-carddav-auth-basic-create
+                         :username "u" :password "p")))
+             (server (ecard-carddav-server-create
+                      :url "https://test.example.com" :auth auth-fn)))
+        (ecard-carddav--auth-cache-clear)
+        ;; Discovery does its work; track how many times the
+        ;; closure was actually invoked.
+        (let ((ab (car (ecard-carddav-discover-addressbooks server))))
+          ;; First batch of operations -- one resolution within TTL.
+          (let ((after-discovery call-count))
+            (ecard-carddav-list-resources ab)
+            (ecard-carddav-list-resources ab)
+            (ecard-carddav-list-resources ab)
+            (should (= call-count after-discovery)))
+          ;; Bypassing TTL by clearing cache forces re-resolution.
+          (ecard-carddav--auth-cache-clear server)
+          (let ((before call-count))
+            (ecard-carddav-list-resources ab)
+            (should (> call-count before)))))
+    (ecard-carddav-test--teardown)))
+
 (ert-deftest ecard-carddav-test-h17-list-resources-signals-on-401 ()
   "H-CARDDAV-17: a non-207 response from list-resources must signal
 `ecard-carddav-http-error', not silently return nil.  Otherwise

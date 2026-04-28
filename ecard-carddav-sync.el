@@ -323,7 +323,11 @@ Returns plist with :added :modified :deleted paths."
 Returns plist with :added :modified :deleted paths."
   (let* ((addressbook (oref sync addressbook))
          (server (oref addressbook server))
-         (auth (oref server auth))
+         ;; H-CARDDAV-4: must use --get-auth so function-typed :auth
+         ;; slots resolve correctly.  Direct (oref server auth) would
+         ;; pass a lambda to `ecard-carddav-auth-get-header' and
+         ;; crash with a wrong-type error.
+         (auth (ecard-carddav--get-auth server))
          (url (oref addressbook url))
          (sync-token (oref sync last-sync-token))
          (request-body (ecard-carddav-sync--make-sync-collection-body sync-token))
@@ -444,7 +448,9 @@ PATHS is list of resource paths to fetch."
 PATHS is list of resource paths to fetch in this batch."
   (let* ((addressbook (oref sync addressbook))
          (server (oref addressbook server))
-         (auth (oref server auth))
+         ;; H-CARDDAV-4: see comment on the matching line in
+         ;; `ecard-carddav-sync--sync-collection'.
+         (auth (ecard-carddav--get-auth server))
          (url (oref addressbook url))
          (request-body (ecard-carddav-sync--make-multiget-body paths))
          ;; RFC 6352 §8.7: addressbook-multiget REPORT MUST be sent

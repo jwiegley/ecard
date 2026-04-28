@@ -359,14 +359,60 @@ If nil, inherits from server's version. Allows per-addressbook version control."
 
 ;;; Helper functions
 
+(defcustom ecard-carddav-auth-cache-ttl 600
+  "Time in seconds to cache resolved authentication objects.
+H-CARDDAV-4: when `:auth' on a server is a function (e.g. one that
+calls `read-passwd' or `auth-source-search'), every HTTP request
+used to invoke it fresh.  An interactive password prompt would then
+fire on every PROPFIND/PUT/REPORT during a sync, and an `auth-source'
+query would re-decrypt `~/.authinfo.gpg' dozens of times in a row.
+We now memoize the result for this many seconds; bumping it lower
+gives more frequent re-reads (useful if the underlying credential
+rotates), bumping it higher keeps prompts rarer.  Set to 0 to
+disable caching entirely."
+  :type 'integer
+  :group 'ecard-carddav)
+
+;; Per-server cache of resolved auth objects.  Keys are the live
+;; server objects (eq-comparable); values are (auth-obj . expiry-ts).
+;; Stored in a weak-keys hash so server objects can be GC'd.
+(defvar ecard-carddav--auth-cache
+  (make-hash-table :test 'eq :weakness 'key)
+  "Memoization table for `ecard-carddav--get-auth'.")
+
+(defun ecard-carddav--auth-cache-clear (&optional server)
+  "Drop the cached auth resolution for SERVER, or all servers if SERVER nil.
+Useful when a refresh failure has left a stale token in the cache; the
+auth-refresh path calls this so the next request re-resolves."
+  (if server
+      (remhash server ecard-carddav--auth-cache)
+    (clrhash ecard-carddav--auth-cache)))
+
 (defun ecard-carddav--get-auth (server)
   "Get authentication object from SERVER, resolving functions if needed.
-If the :auth slot contains a function, call it to get the auth object.
-Otherwise, return the auth object directly."
+If the :auth slot contains a function, call it to get the auth object;
+the result is memoized for `ecard-carddav-auth-cache-ttl' seconds (per
+SERVER) so a single sync run does not re-prompt the user or re-query
+auth-source on every request.  Otherwise, return the auth object
+directly without caching."
   (let ((auth (oref server auth)))
-    (if (functionp auth)
-        (funcall auth)
-      auth)))
+    (cond
+     ((not (functionp auth))
+      auth)
+     ((<= ecard-carddav-auth-cache-ttl 0)
+      (funcall auth))
+     (t
+      (let* ((entry (gethash server ecard-carddav--auth-cache))
+             (cached (car-safe entry))
+             (expiry (cdr-safe entry))
+             (now (float-time)))
+        (if (and cached expiry (< now expiry))
+            cached
+          (let ((fresh (funcall auth)))
+            (puthash server
+                     (cons fresh (+ now ecard-carddav-auth-cache-ttl))
+                     ecard-carddav--auth-cache)
+            fresh)))))))
 
 ;;; XML generation helpers
 
