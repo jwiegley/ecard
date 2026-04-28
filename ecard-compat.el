@@ -107,38 +107,104 @@ Returns decoded string."
              (list "BASE64 decode failed" (error-message-string err))))))
 
 (defun ecard-compat--decode-quoted-printable (encoded-value &optional charset)
-  "Decode QUOTED-PRINTABLE ENCODED-VALUE with optional CHARSET.
-Returns decoded string.
-Handles soft line breaks (=\\r\\n or =\\n) and =XX hex sequences.
+  "Decode a QUOTED-PRINTABLE ENCODED-VALUE with optional CHARSET label.
+Returns the decoded multibyte string.
 
-Performance: Uses list accumulation instead of O(n²) string concatenation."
+vCard 2.1 §2.1.3 / RFC 1521 specify QP semantics:
+
+* `=XX' (two uppercase hex digits) decodes to a single byte XX;
+* a trailing `=' immediately followed by a line ending is a *soft
+  line break* and is removed without producing any byte.
+
+The CHARSET argument is the charset declared on the surrounding vCard
+property (e.g. `Shift_JIS', `Windows-1252').  Each `=XX' encodes a
+single byte of that charset, and multi-byte CJK sequences arrive as
+*pairs* of `=XX' tuples.  The previous implementation indexed into
+the encoded string using `aref' (which yields characters, not bytes)
+and concatenated decoded values as Emacs character codes -- correct
+only by coincidence for Latin-1, broken for any byte sequence outside
+the ASCII range.  This rewrite collects the decoded *bytes* into a
+unibyte string and only then runs the charset decoder, which knows
+how to recombine multi-byte sequences."
   (condition-case err
-      (let ((chars nil)  ; Accumulate characters in reverse order - O(1) per char
-            (i 0)
-            (len (length encoded-value)))
-        ;; First, remove soft line breaks
+      (let* ((bytes nil)
+             (i 0)
+             (len (length encoded-value)))
+        ;; NOTE: do NOT pre-collapse `=\\r\\n' here.  vCard 2.1 QP soft
+        ;; line breaks must be unfolded *before* RFC-822 line unfolding
+        ;; runs (handled by the caller via
+        ;; `ecard-compat--unfold-quoted-printable-lines'); by the time
+        ;; we get here the encoded text is a single physical line, so a
+        ;; trailing `=' followed by an actual line break would already
+        ;; have been removed.  Keep the regex strip for defense in
+        ;; depth.
         (setq encoded-value (replace-regexp-in-string "=[\r\n]+" "" encoded-value))
         (setq len (length encoded-value))
 
-        ;; Decode =XX sequences - accumulate chars in list
         (while (< i len)
           (let ((char (aref encoded-value i)))
             (if (and (= char ?=) (< (+ i 2) len))
                 (let ((hex (substring encoded-value (1+ i) (+ i 3))))
-                  (push (string-to-number hex 16) chars)
-                  (setq i (+ i 3)))
-              (push char chars)
+                  (cond
+                   ((string-match-p "\\`[0-9A-Fa-f][0-9A-Fa-f]\\'" hex)
+                    (push (logand (string-to-number hex 16) #xff) bytes)
+                    (setq i (+ i 3)))
+                   ;; Malformed `=XY': preserve bytes literally rather
+                   ;; than smuggling NUL into the decoded text.
+                   (t
+                    (push char bytes)
+                    (setq i (1+ i)))))
+              (push (logand char #xff) bytes)
               (setq i (1+ i)))))
 
-        ;; Build result string from accumulated characters - O(n)
-        (let ((result (concat (nreverse chars))))
-          ;; Convert from charset if specified
+        (let ((unibyte (apply #'unibyte-string (nreverse bytes))))
           (if charset
-              (ecard-compat--convert-charset result charset)
-            result)))
+              (let ((cs (ecard-compat--lookup-coding-system charset)))
+                (decode-coding-string unibyte (or cs 'utf-8)))
+            (decode-coding-string unibyte 'utf-8))))
     (error
      (signal 'ecard-compat-encoding-error
              (list "QUOTED-PRINTABLE decode failed" (error-message-string err))))))
+
+(defun ecard-compat--unfold-quoted-printable-lines (lines)
+  "Pre-process LINES, joining vCard 2.1 QP soft-line continuations.
+
+A QP-encoded value that carries `ENCODING=QUOTED-PRINTABLE' may span
+multiple physical lines using a trailing `=' as the soft-line-break
+sentinel.  Per vCard 2.1 §2.1.3 / RFC 1521 §5.2 this *must* be
+processed before generic RFC-822 LWSP unfolding -- otherwise
+`= \\r\\n ' continuation markers have already been collapsed and the
+QP decoder splices bytes incorrectly.
+
+Returns a new list with QP-encoded properties merged into a single
+logical line and the trailing `=' bytes removed."
+  (let ((result nil)
+        (rest lines))
+    (while rest
+      (let ((line (car rest)))
+        (cond
+         ;; A QP-encoded property header: collect physical lines until
+         ;; one does not end with `=', drop the trailing `=' on each
+         ;; continuation, and re-emit the joined line.
+         ((and (stringp line)
+               (string-match-p "[Qq][Uu][Oo][Tt][Ee][Dd]-[Pp][Rr][Ii][Nn][Tt][Aa][Bb][Ll][Ee]" line)
+               (string-suffix-p "=" line))
+          (let ((parts (list (substring line 0 -1))))
+            (setq rest (cdr rest))
+            (while (and rest
+                        (let ((next (car rest)))
+                          (and (stringp next)
+                               (string-suffix-p "=" next))))
+              (push (substring (car rest) 0 -1) parts)
+              (setq rest (cdr rest)))
+            (when rest
+              (push (car rest) parts)
+              (setq rest (cdr rest)))
+            (push (mapconcat #'identity (nreverse parts) "") result)))
+         (t
+          (push line result)
+          (setq rest (cdr rest))))))
+    (nreverse result)))
 
 (defun ecard-compat--decode-value (value encoding &optional charset)
   "Decode VALUE with ENCODING and optional CHARSET.
@@ -155,18 +221,72 @@ Returns decoded string."
         (ecard-compat--decode-quoted-printable value charset))
        (t value)))))
 
+(defconst ecard-compat--charset-alist
+  '(("ISO-8859-1"   . iso-8859-1)
+    ("ISO8859-1"    . iso-8859-1)
+    ("ISO-8859-2"   . iso-8859-2)
+    ("ISO-8859-15"  . iso-8859-15)
+    ("WINDOWS-1252" . cp1252)
+    ("CP1252"       . cp1252)
+    ("WINDOWS-1251" . cp1251)
+    ("CP1251"       . cp1251)
+    ("UTF-8"        . utf-8)
+    ("UTF8"         . utf-8)
+    ("US-ASCII"     . us-ascii)
+    ("ASCII"        . us-ascii)
+    ("SHIFT_JIS"    . japanese-shift-jis)
+    ("SHIFT-JIS"    . japanese-shift-jis)
+    ("SJIS"         . japanese-shift-jis)
+    ("EUC-JP"       . japanese-iso-8bit)
+    ("ISO-2022-JP"  . iso-2022-jp)
+    ("GB2312"       . chinese-gb2312)
+    ("GBK"          . chinese-gbk)
+    ("BIG5"         . big5)
+    ("KOI8-R"       . koi8-r)
+    ("KOI8-U"       . koi8-u))
+  "Mapping from vCard CHARSET= label to Emacs coding-system symbol.
+Lookup is case-insensitive (the matcher upcases the input) and tolerant
+of both hyphenated (`ISO-8859-1') and unhyphenated (`ISO8859-1') forms.")
+
+(defun ecard-compat--lookup-coding-system (charset)
+  "Resolve a CHARSET label string to an Emacs coding-system symbol.
+Falls back to `coding-system-from-name' when the alist has no entry,
+and returns nil if the charset cannot be identified.  Case-insensitive."
+  (when (and charset (stringp charset))
+    (let* ((key (upcase charset))
+           (cs (cdr (assoc key ecard-compat--charset-alist))))
+      (or cs
+          (let ((from-name (and (fboundp 'coding-system-from-name)
+                                (coding-system-from-name (downcase charset)))))
+            (and from-name (coding-system-p from-name) from-name))))))
+
 (defun ecard-compat--convert-charset (value charset)
-  "Convert VALUE from CHARSET to UTF-8.
-CHARSET is string like \"ISO-8859-1\" or \"UTF-8\".
-Returns UTF-8 encoded string."
+  "Convert VALUE from CHARSET to a multibyte UTF-8 string.
+
+vCard 2.1 §2.1.6 advertises the bytes following CHARSET= as that
+charset's encoding, but Emacs's `intern' yields the *symbol* form of
+the string -- which only happens to be a valid coding system for a
+narrow Latin-1/UTF-8 subset.  `Windows-1252' was being interned as
+`windows-1252' (not a registered coding-system; the right symbol is
+`cp1252'), `Shift_JIS' as `shift_jis' (should be
+`japanese-shift-jis'), and so on, producing mojibake on any
+real-world legacy export.
+
+This routine consults `ecard-compat--charset-alist' first and falls
+back to `coding-system-from-name'.  Unknown charsets emit a one-line
+warning and return VALUE unchanged."
   (if (or (null charset)
           (string-match-p "UTF-?8" (upcase charset)))
       value
     (condition-case err
-        (let ((coding-system (intern (downcase charset))))
-          (if (coding-system-p coding-system)
-              (decode-coding-string value coding-system)
-            value))
+        (let ((coding-system (ecard-compat--lookup-coding-system charset)))
+          (cond
+           ((and coding-system (coding-system-p coding-system))
+            (decode-coding-string value coding-system))
+           (t
+            (message "vCard: unknown CHARSET=%s; leaving value unconverted"
+                     charset)
+            value)))
       (error
        (message "vCard charset conversion failed for %s: %s"
                 charset (error-message-string err))

@@ -867,5 +867,40 @@ Ensures the fix didn't break existing functionality."
   (let ((pos (ecard--find-value-separator ":value")))
     (should (= pos 0))))
 
+;;; C4/C5/C6 regressions: QP byte semantics and charset mapping
+
+(ert-deftest ecard-compat-c5-charset-windows-1252-maps-to-cp1252 ()
+  "C5: `WINDOWS-1252' must resolve to the Emacs coding-system `cp1252',
+not the bare `windows-1252' symbol that bare `intern' produced."
+  (let ((cs (ecard-compat--lookup-coding-system "Windows-1252")))
+    (should (eq cs 'cp1252))
+    (should (coding-system-p cs))))
+
+(ert-deftest ecard-compat-c5-charset-shift-jis-maps-correctly ()
+  "C5: `Shift_JIS' must resolve to `japanese-shift-jis'."
+  (let ((cs (ecard-compat--lookup-coding-system "Shift_JIS")))
+    (should (eq cs 'japanese-shift-jis))))
+
+(ert-deftest ecard-compat-c5-charset-case-insensitive ()
+  "C5: charset lookup is case-insensitive."
+  (should (eq (ecard-compat--lookup-coding-system "iso-8859-1") 'iso-8859-1))
+  (should (eq (ecard-compat--lookup-coding-system "ISO-8859-1") 'iso-8859-1))
+  (should (eq (ecard-compat--lookup-coding-system "Iso-8859-1") 'iso-8859-1)))
+
+(ert-deftest ecard-compat-c6-qp-decodes-multibyte-shift-jis ()
+  "C6: QP=XX bytes for a multi-byte charset must be assembled into a
+unibyte buffer and only then passed to the charset decoder.  Each
+`=XX' is a *byte*, not a codepoint; decoding `=82=A0' (Shift_JIS for
+`あ') as two independent codepoints produced mojibake."
+  (let ((decoded (ecard-compat--decode-quoted-printable "=82=A0" "Shift_JIS")))
+    (should (string= decoded "あ"))))
+
+(ert-deftest ecard-compat-c6-qp-malformed-=XY-not-treated-as-NUL ()
+  "C6/M-COMPAT-1: malformed `=XY' (non-hex digits) must not silently
+inject a NUL byte; the encoded bytes are preserved literally."
+  (let ((decoded (ecard-compat--decode-quoted-printable "abc=XYz")))
+    (should (string-match-p "abc.*XYz" decoded))
+    (should-not (string-match-p "\0" decoded))))
+
 (provide 'ecard-compat-test)
 ;;; ecard-compat-test.el ends here
