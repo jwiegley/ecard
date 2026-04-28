@@ -978,5 +978,50 @@ the same shape `url.el' would create.  The function must signal
          :type 'ecard-carddav-http-error)))
     (should-not (get-buffer sentinel-name))))
 
+(ert-deftest ecard-carddav-test-h17-list-resources-signals-on-401 ()
+  "H-CARDDAV-17: a non-207 response from list-resources must signal
+`ecard-carddav-http-error', not silently return nil.  Otherwise
+sync-full bumps the local sync-token to match the server's even
+though it never saw the contents, and the subsequent incremental
+sync thinks the addressbook is caught up."
+  (ecard-carddav-test--setup)
+  (unwind-protect
+      (let* ((auth (ecard-carddav-auth-basic-create
+                    :username "user" :password "pass"))
+             (server (ecard-carddav-server-create
+                      :url "https://test.example.com" :auth auth))
+             (ab (car (ecard-carddav-discover-addressbooks server))))
+        ;; Discovery has already happened above; stub only the
+        ;; list-resources request now, by interposing on the lower
+        ;; `ecard-carddav--request' so the retry wrapper still
+        ;; records the failure properly.
+        (cl-letf (((symbol-function 'ecard-carddav--request)
+                   (lambda (method _url _auth &rest _ignored)
+                     (with-current-buffer (generate-new-buffer " *401-fake*")
+                       (insert "HTTP/1.1 401 Unauthorized\r\n")
+                       (insert "Content-Type: text/plain\r\n\r\n")
+                       (insert "Forbidden")
+                       (current-buffer)))))
+          (should-error (ecard-carddav-list-resources ab)
+                        :type 'ecard-carddav-http-error)))
+    (ecard-carddav-test--teardown)))
+
+(ert-deftest ecard-carddav-test-h17-empty-addressbook-returns-nil ()
+  "H-CARDDAV-17 (counter-positive): a real, empty 207 response must
+still return nil without signaling, so we do not regress the
+genuinely-empty-addressbook path."
+  (ecard-carddav-test--setup)
+  (unwind-protect
+      (let* ((auth (ecard-carddav-auth-basic-create
+                    :username "user" :password "pass"))
+             (server (ecard-carddav-server-create
+                      :url "https://test.example.com" :auth auth))
+             (ab (car (ecard-carddav-discover-addressbooks server))))
+        ;; No vCards added to the mock; expect empty list.
+        (let ((result (ecard-carddav-list-resources ab)))
+          (should (listp result))
+          (should (null result))))
+    (ecard-carddav-test--teardown)))
+
 (provide 'ecard-carddav-tests)
 ;;; ecard-carddav-tests.el ends here

@@ -53,6 +53,13 @@
 (require 'subr-x)
 
 (defvar url-http-data)
+(defvar url-http-target-url)
+
+;; Forward declaration so `ecard-sync--allowed-hosts-for-server'
+;; (below) can read the user's configured server before its
+;; `defcustom' has been seen in source order.  Without this the
+;; byte-compiler emits "reference to free variable".
+(defvar ecard-sync-server)
 
 ;;; Encoding fix for url.el
 
@@ -68,6 +75,53 @@
 ;; The fix: when body data is present, build headers without the body
 ;; (which passes the check), then reconstruct the full request as a
 ;; unibyte string.
+;;
+;; H-SYNC-1: This advice is INSTALLED ONLY during a CardDAV request
+;; (via `ecard-sync--with-url-fix') and only fires when the request
+;; targets a host the user has authorized.  Earlier versions installed
+;; the advice globally at load time, which interposed on every other
+;; library that uses `url.el' (gnus, eww, package.el, gptel, mu4e,
+;; auth-source, ...).  Scoping the advice keeps the blast radius
+;; bounded to the CardDAV PUT/PROPFIND/REPORT round-trip we actually
+;; care about.
+
+(defvar ecard-sync--allowed-hosts nil
+  "Hosts the multibyte-fix advice is allowed to act on, per call site.
+Bound dynamically by `ecard-sync--with-url-fix' to a list of hosts
+extracted from the configured CardDAV server.  When non-nil, the
+advice is a no-op for any URL whose host does not appear here, so
+that even if the advice fires on an unrelated request that happens
+to overlap our dynamic extent (a stray `url-retrieve' from a hook,
+say), we leave that request alone.")
+
+(defun ecard-sync--target-host ()
+  "Return the host of the URL `url-http-create-request' is building.
+Reads `url-http-target-url', which url.el binds for the duration of
+the request.  Returns nil if the variable has no value or its value
+cannot be parsed.
+
+We deliberately use a `condition-case' guard rather than a `boundp'
+test because `boundp' returns nil for a special variable whose
+value cell has never been set, even when a caller has installed a
+dynamic `let' binding around us — and url.el binds the variable
+that way inside `url-http-create-request'."
+  (condition-case nil
+      (and url-http-target-url
+           (url-host url-http-target-url))
+    (error nil)))
+
+(defun ecard-sync--should-fix-request-p ()
+  "Return non-nil when the multibyte fix should rewrite the current request.
+Permits the rewrite when `ecard-sync--allowed-hosts' is nil (no host
+restriction in effect — caller did not configure one) or when the
+target host appears in that list."
+  (or (null ecard-sync--allowed-hosts)
+      (let ((host (ecard-sync--target-host)))
+        (and host
+             (cl-some (lambda (allowed)
+                        (and (stringp allowed)
+                             (string-equal-ignore-case host allowed)))
+                      ecard-sync--allowed-hosts)))))
 
 (defun ecard-sync--fix-multibyte-request (orig-fn)
   "Around advice for `url-http-create-request' to prevent multibyte errors.
@@ -81,11 +135,16 @@ two-byte eight-bit characters, corrupting the data.
 
 The fix: build headers without the body (which passes url.el's
 check), encode headers to unibyte (they are ASCII), then concat
-two unibyte strings so no byte promotion occurs."
+two unibyte strings so no byte promotion occurs.
+
+Acts only when invoked through `ecard-sync--with-url-fix' for a
+host the caller has authorized; otherwise simply forwards to
+ORIG-FN (H-SYNC-1)."
   (let ((saved-data url-http-data))
     (if (and saved-data
              (stringp saved-data)
-             (not (zerop (length saved-data))))
+             (not (zerop (length saved-data)))
+             (ecard-sync--should-fix-request-p))
         ;; Body data present — handle potential multibyte concat issue
         (progn
           (setq url-http-data nil)
@@ -107,10 +166,57 @@ two unibyte strings so no byte promotion occurs."
                 ;; Both header-bytes and body are unibyte — concat is safe.
                 (concat header-bytes body))
             (setq url-http-data saved-data)))
-      ;; No body — just call original
+      ;; No body, or host not allow-listed — just call original
       (funcall orig-fn))))
 
-(advice-add 'url-http-create-request :around #'ecard-sync--fix-multibyte-request)
+(defun ecard-sync--allowed-hosts-for-server ()
+  "Return the list of hosts the multibyte fix is permitted to rewrite.
+Derived from `ecard-sync-server' so that the advice acts only on the
+CardDAV endpoint the user has configured.  Returns nil when the
+server is not yet configured (caller is presumably running a unit
+test or the configuration hasn't been loaded), in which case the
+advice falls back to its previous unconditional behavior — but only
+inside `ecard-sync--with-url-fix', so the global blast radius is
+still gone."
+  (let ((server ecard-sync-server))
+    (cond
+     ((null server) nil)
+     ((ecard-carddav-server-p server)
+      (let ((url (oref server url)))
+        (when (stringp url)
+          (let ((host (condition-case nil
+                          (url-host (url-generic-parse-url url))
+                        (error nil))))
+            (when host (list host))))))
+     ((listp server)
+      (let ((url (plist-get server :url)))
+        (when (stringp url)
+          (let ((host (condition-case nil
+                          (url-host (url-generic-parse-url url))
+                        (error nil))))
+            (when host (list host)))))))))
+
+(defmacro ecard-sync--with-url-fix (&rest body)
+  "Run BODY with the multibyte-request fix advice installed.
+The advice is added before BODY runs and removed unconditionally
+after, so an unwind from inside BODY (signal, `quit', non-local
+exit) does not leave the advice attached to `url-http-create-request'
+where it would interpose on every other url.el caller in the
+session (gnus, eww, package.el, gptel, mu4e, auth-source).
+
+The advice is also gated on the configured CardDAV server's host
+via `ecard-sync--allowed-hosts' so any unrelated `url-retrieve'
+that happens to fire concurrently (a hook in `pre-command-hook',
+a Org export, an idle timer) is left alone."
+  (declare (indent 0) (debug t))
+  `(let ((ecard-sync--allowed-hosts (ecard-sync--allowed-hosts-for-server)))
+     (unwind-protect
+         (progn
+           (advice-add 'url-http-create-request :around
+                       #'ecard-sync--fix-multibyte-request)
+           ,@body)
+       (advice-remove 'url-http-create-request
+                      #'ecard-sync--fix-multibyte-request))))
 
 ;;; Custom group
 
@@ -628,11 +734,24 @@ Process:
 
 The org :ID property is used directly as the vCard UID.
 If a vCard is found on the server by name search, the org :ID
-is changed to match the server's UID."
+is changed to match the server's UID.
+
+The url.el multibyte-request fix is installed only for the duration
+of this call, scoped to the configured CardDAV host (H-SYNC-1).  When
+batching syncs through `ecard-sync-all-entries', that loop installs
+the advice once around the whole batch and dispatches to the internal
+`ecard-sync--do-entry' worker so we don't pay the advice-add/remove
+cost per heading."
   (interactive)
   (unless (derived-mode-p 'org-mode)
     (user-error "Not in org-mode buffer"))
+  (ecard-sync--with-url-fix
+   (ecard-sync--do-entry)))
 
+(defun ecard-sync--do-entry ()
+  "Internal worker for `ecard-sync-entry'.
+Performs the same work but assumes the multibyte-request advice has
+already been installed by the caller (via `ecard-sync--with-url-fix')."
   (save-excursion
     (org-back-to-heading t)
     (let* ((addressbook (ecard-sync--get-addressbook))
@@ -741,34 +860,39 @@ arbitrarily long retry storm."
   (interactive)
   (unless (derived-mode-p 'org-mode)
     (user-error "Not in org-mode buffer"))
-  (let ((count 0)
-        (errors 0)
-        (consecutive-errors 0)
-        (aborted nil))
-    (save-excursion
-      (org-map-entries
-       (lambda ()
-         (unless aborted
-           (condition-case err
-               (progn
-                 (ecard-sync-entry)
-                 (setq count (1+ count)
-                       consecutive-errors 0))
-             (quit (setq aborted 'quit) (signal (car err) (cdr err)))
-             (error
-              (setq errors (1+ errors)
-                    consecutive-errors (1+ consecutive-errors))
-              (message "Error syncing entry: %s"
-                       (error-message-string err))
-              (when (>= consecutive-errors ecard-sync-error-budget)
-                (setq aborted 'budget))))))
-       nil 'file))
-    (cond
-     ((eq aborted 'budget)
-      (message "Sync aborted after %d consecutive errors (synced %d, errors %d)"
-               ecard-sync-error-budget count errors))
-     (t
-      (message "Synced %d entries (%d errors)" count errors)))))
+  ;; Install the multibyte-request fix once for the whole loop so we
+  ;; pay the advice-add/remove cost a single time and so a `quit' from
+  ;; the user mid-loop still tears it down via `unwind-protect'
+  ;; (H-SYNC-1).
+  (ecard-sync--with-url-fix
+   (let ((count 0)
+         (errors 0)
+         (consecutive-errors 0)
+         (aborted nil))
+     (save-excursion
+       (org-map-entries
+        (lambda ()
+          (unless aborted
+            (condition-case err
+                (progn
+                  (ecard-sync--do-entry)
+                  (setq count (1+ count)
+                        consecutive-errors 0))
+              (quit (setq aborted 'quit) (signal (car err) (cdr err)))
+              (error
+               (setq errors (1+ errors)
+                     consecutive-errors (1+ consecutive-errors))
+               (message "Error syncing entry: %s"
+                        (error-message-string err))
+               (when (>= consecutive-errors ecard-sync-error-budget)
+                 (setq aborted 'budget))))))
+        nil 'file))
+     (cond
+      ((eq aborted 'budget)
+       (message "Sync aborted after %d consecutive errors (synced %d, errors %d)"
+                ecard-sync-error-budget count errors))
+      (t
+       (message "Synced %d entries (%d errors)" count errors))))))
 
 (provide 'ecard-sync)
 ;;; ecard-sync.el ends here

@@ -828,7 +828,13 @@ Returns absolute URL string."
 (defun ecard-carddav-list-resources (addressbook)
   "List all vCard resources in ADDRESSBOOK.
 Returns list of `ecard-carddav-resource' objects with ETags but no vCard data.
-Updates ADDRESSBOOK resources slot."
+Updates ADDRESSBOOK resources slot.
+
+H-CARDDAV-17: a non-207 response (401, 403, 5xx, ...) must signal
+`ecard-carddav-http-error' rather than silently returning nil.
+Otherwise `ecard-carddav-sync-full' bumps `last-sync-token' /
+`last-ctag' to the server values it never actually saw, and the
+subsequent incremental sync thinks the addressbook is caught up."
   (let* ((server (oref addressbook server))
          (auth (ecard-carddav--get-auth server))
          (url (oref addressbook url))
@@ -840,13 +846,20 @@ Updates ADDRESSBOOK resources slot."
                   "application/xml; charset=utf-8"
                   '(("Depth" . "1")))))
     (unwind-protect
-        (let* ((status (ecard-carddav--get-http-status buffer))
-               (xml (when (and status (= status 207))
-                      (ecard-carddav--parse-xml-response buffer)))
-               (resources (when xml
-                            (ecard-carddav--parse-resources xml addressbook url))))
-          (oset addressbook resources resources)
-          resources)
+        (let ((status (ecard-carddav--get-http-status buffer)))
+          (cond
+           ((null status)
+            (signal 'ecard-carddav-http-error
+                    (list "PROPFIND list-resources: malformed response (no HTTP status)" url)))
+           ((/= status 207)
+            (signal 'ecard-carddav-http-error
+                    (list "PROPFIND list-resources failed" status url)))
+           (t
+            (let* ((xml (ecard-carddav--parse-xml-response buffer))
+                   (resources (when xml
+                                (ecard-carddav--parse-resources xml addressbook url))))
+              (oset addressbook resources resources)
+              resources))))
       (kill-buffer buffer))))
 
 (defun ecard-carddav--parse-resources (xml addressbook base-url)

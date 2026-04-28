@@ -15,6 +15,12 @@
 (require 'ecard)
 (require 'ecard-sync)
 
+;; The H-SYNC-1 host-allow-list tests rely on `let'-binding
+;; `url-http-target-url' so the helpers in ecard-sync.el see the
+;; URL the request is targeting.  Under lexical-binding (this file)
+;; that requires an explicit `defvar' to mark the symbol special.
+(defvar url-http-target-url)
+
 ;;; Test utilities
 
 (defun ecard-sync-test--create-org-buffer ()
@@ -349,6 +355,77 @@ is unibyte UTF-8 containing bytes >= 0x80 (e.g., Bahá'í)."
       (should body-start)
       ;; The UTF-8 bytes for "á" (0xC3 0xA1) and "í" (0xC3 0xAD) must be intact
       (should (string-match-p "Bah" (decode-coding-string request 'utf-8))))))
+
+;;; H-SYNC-1: scoped advice tests
+
+(ert-deftest ecard-sync-test-advice-not-installed-at-load ()
+  "H-SYNC-1: loading ecard-sync must NOT install global advice on
+`url-http-create-request'.  Other libraries that share `url.el'
+(gnus, eww, gptel, mu4e, package.el, auth-source, ...) must not
+see our multibyte rewrite at all when the user has not asked for
+a CardDAV sync."
+  (require 'nadvice)
+  (should (not
+           (advice-member-p #'ecard-sync--fix-multibyte-request
+                            'url-http-create-request))))
+
+(ert-deftest ecard-sync-test-with-url-fix-installs-and-removes ()
+  "H-SYNC-1: `ecard-sync--with-url-fix' must install the advice for
+the dynamic extent of BODY and remove it on every exit path,
+including non-local exits via `signal'.  Otherwise a single failed
+sync would leave the advice attached for the rest of the session,
+silently rewriting every other library's url.el requests."
+  (require 'nadvice)
+  ;; Sanity: not installed at the start.
+  (should (not (advice-member-p #'ecard-sync--fix-multibyte-request
+                                'url-http-create-request)))
+  ;; Installed during BODY.
+  (let ((seen nil))
+    (ecard-sync--with-url-fix
+     (setq seen (advice-member-p #'ecard-sync--fix-multibyte-request
+                                 'url-http-create-request)))
+    (should seen))
+  ;; Removed after normal exit.
+  (should (not (advice-member-p #'ecard-sync--fix-multibyte-request
+                                'url-http-create-request)))
+  ;; Removed even when BODY signals.
+  (condition-case _err
+      (ecard-sync--with-url-fix
+       (signal 'error '("synthetic sync failure")))
+    (error nil))
+  (should (not (advice-member-p #'ecard-sync--fix-multibyte-request
+                                'url-http-create-request))))
+
+(ert-deftest ecard-sync-test-host-allow-list-unrelated-host ()
+  "H-SYNC-1: when an allow-list is in effect (typical: server is
+configured), the advice must be a no-op for hosts that are not in
+the list.  Stops a stray `url-retrieve' to gnus/eww/gptel from
+having its body rewritten while a CardDAV sync happens to be in
+progress."
+  (let ((ecard-sync--allowed-hosts '("contacts.example.com")))
+    ;; No `url-http-target-url' bound — host lookup returns nil, so
+    ;; the predicate must NOT permit the rewrite.
+    (let ((url-http-target-url nil))
+      (should (not (ecard-sync--should-fix-request-p))))
+    ;; Bound but unrelated host.
+    (let ((url-http-target-url
+           (url-generic-parse-url "https://gnus.invalid/feed")))
+      (should (not (ecard-sync--should-fix-request-p))))
+    ;; Match (case insensitive).
+    (let ((url-http-target-url
+           (url-generic-parse-url "https://Contacts.Example.Com/path")))
+      (should (ecard-sync--should-fix-request-p)))))
+
+(ert-deftest ecard-sync-test-allowed-hosts-from-server ()
+  "H-SYNC-1: `ecard-sync--allowed-hosts-for-server' must extract the
+host from a plist-shaped configuration and must return nil when the
+server is unconfigured."
+  (let ((ecard-sync-server nil))
+    (should (null (ecard-sync--allowed-hosts-for-server))))
+  (let ((ecard-sync-server '(:url "https://dav.example.org:8443/contacts/"
+                                  :username "u" :password "p")))
+    (should (equal (ecard-sync--allowed-hosts-for-server)
+                   '("dav.example.org")))))
 
 (provide 'ecard-sync-test)
 ;;; ecard-sync-test.el ends here
