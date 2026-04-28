@@ -40,6 +40,8 @@
 (require 'cl-lib)
 (require 'eieio)
 (require 'auth-source)
+(require 'url-parse)
+(require 'url-util)
 
 ;;; Custom group
 
@@ -257,12 +259,95 @@ Returns non-nil if token exists and hasn't expired."
              (< (float-time) expires-at)))
        t))
 
-(cl-defmethod ecard-carddav-auth-refresh ((_auth ecard-carddav-auth-oauth2))
+;; Dynamic variables consumed by `url-retrieve-synchronously'; declared
+;; here so byte-compile under lexical-binding does not flag the
+;; surrounding `let' as binding unused lexicals.
+(defvar url-request-method)
+(defvar url-request-extra-headers)
+(defvar url-request-data)
+
+(cl-defmethod ecard-carddav-auth-refresh ((auth ecard-carddav-auth-oauth2))
   "Refresh OAuth2 AUTH access token using refresh token.
-This is a placeholder for future OAuth2 implementation.
-Signals error if not implemented."
-  (signal 'ecard-carddav-auth-error
-          '("OAuth2 token refresh not yet implemented")))
+H-CARDDAV-5: implements RFC 6749 §6 refresh-token POST against the
+configured `token-url'.  On success, mutates AUTH in place with the
+new access-token / expires-at / refresh-token (servers commonly
+rotate the refresh token, so we honor a new one when sent) and
+returns AUTH.  On failure signals `ecard-carddav-auth-error'."
+  (require 'json)
+  (let* ((refresh-token (oref auth refresh-token))
+         (token-url (oref auth token-url))
+         (client-id (oref auth client-id))
+         (client-secret (oref auth client-secret)))
+    (unless (and refresh-token token-url client-id)
+      (signal 'ecard-carddav-auth-error
+              '("OAuth2 refresh requires refresh-token, token-url, and client-id")))
+    (let ((url-request-method "POST")
+          (url-request-extra-headers
+           '(("Content-Type" . "application/x-www-form-urlencoded")))
+          (url-request-data
+           (mapconcat
+            (lambda (p)
+              (concat (url-hexify-string (car p)) "="
+                      (url-hexify-string (cdr p))))
+            (delq nil
+                  (list (cons "grant_type" "refresh_token")
+                        (cons "refresh_token" refresh-token)
+                        (cons "client_id" client-id)
+                        (and client-secret
+                             (cons "client_secret" client-secret))))
+            "&")))
+      (with-current-buffer (url-retrieve-synchronously token-url t nil 30)
+        (unwind-protect
+            (progn
+              (goto-char (point-min))
+              (unless (re-search-forward "^HTTP/[0-9.]+ \\([0-9]+\\)" nil t)
+                (signal 'ecard-carddav-auth-error
+                        '("OAuth2 refresh: malformed response")))
+              (let ((status (string-to-number (match-string 1))))
+                (unless (= status 200)
+                  (signal 'ecard-carddav-auth-error
+                          (list "OAuth2 refresh failed" status))))
+              (re-search-forward "\r?\n\r?\n" nil t)
+              (let* ((body (buffer-substring-no-properties (point) (point-max)))
+                     (json-object-type 'alist)
+                     (parsed (json-read-from-string body))
+                     (new-access (cdr (assq 'access_token parsed)))
+                     (new-refresh (cdr (assq 'refresh_token parsed)))
+                     (expires-in (cdr (assq 'expires_in parsed))))
+                (unless new-access
+                  (signal 'ecard-carddav-auth-error
+                          '("OAuth2 refresh: no access_token in response")))
+                (oset auth access-token new-access)
+                (when new-refresh
+                  (oset auth refresh-token new-refresh))
+                (when expires-in
+                  (oset auth expires-at
+                        (+ (float-time) (max 0 (- expires-in 30)))))))
+          (kill-buffer (current-buffer)))))
+    auth))
+
+;;; H-SEC-2: redact OAuth2 secrets when an auth instance is printed.
+;;; Without this, `prin1' / `format \"%S\"' on an auth object embeds
+;;; the client-secret and access/refresh tokens directly into
+;;; *Messages*, error backtraces, and any cache index that round-trips
+;;; through `read'.  Override `cl-print-object' so the literal token
+;;; strings never appear in user-visible output.
+
+(cl-defmethod cl-print-object ((auth ecard-carddav-auth-oauth2) stream)
+  (princ (format "#<ecard-carddav-auth-oauth2 client-id=%s expires-at=%s [tokens redacted]>"
+                 (or (oref auth client-id) "?")
+                 (or (oref auth expires-at) "n/a"))
+         stream))
+
+(cl-defmethod cl-print-object ((auth ecard-carddav-auth-basic) stream)
+  (princ (format "#<ecard-carddav-auth-basic user=%s [password redacted]>"
+                 (or (oref auth username) "?"))
+         stream))
+
+(cl-defmethod cl-print-object ((auth ecard-carddav-auth-bearer) stream)
+  (princ (format "#<ecard-carddav-auth-bearer [token redacted] expires-at=%s>"
+                 (or (oref auth expires-at) "n/a"))
+         stream))
 
 ;;;###autoload
 (defun ecard-carddav-auth-oauth2-create (&rest args)
@@ -299,16 +384,38 @@ This is a structure for future implementation."
 
 ;;; auth-source integration
 
+(defun ecard-carddav-auth--port-for-url (url)
+  "Return the port string suitable for `auth-source-search :port' for URL.
+Returns the explicit URL port if present, falls back to the symbolic
+service name (`https' / `http' / `carddav' / `carddavs') so that an
+entry like `machine carddav.example.com port carddavs ...' in
+~/.authinfo.gpg matches even on non-standard ports."
+  (require 'url-parse)
+  (let* ((parsed (url-generic-parse-url url))
+         (explicit-port (and parsed (url-port-if-non-default parsed)))
+         (scheme (and parsed (downcase (or (url-type parsed) "")))))
+    (cond
+     (explicit-port (number-to-string explicit-port))
+     ((string= scheme "https") "https")
+     ((string= scheme "http") "http")
+     (t "https"))))
+
 (defun ecard-carddav-auth-from-authinfo (host &optional port)
   "Create Basic Auth credentials from auth-source for HOST and PORT.
 Searches auth-source (e.g., ~/.authinfo.gpg) for credentials.
 Returns `ecard-carddav-auth-basic' object or nil if not found.
 
-PORT defaults to 443 (HTTPS)."
-  (let* ((port (or port 443))
+H-SEC-3: PORT may now be a number, a service-name string (\"https\",
+\"carddavs\"), or nil.  Previously the function defaulted to fixed
+port 443, so any CardDAV server on a non-standard port (Radicale on
+:5232, FastMail-test on :8443, mock fixtures on :8080) silently failed
+to find a credential and the package fell back to plaintext config.
+Pass-through any port the caller provides; default to the symbolic
+\"https\" service name when no port is given."
+  (let* ((port-arg (or port "https"))
          (found (auth-source-search
                  :host host
-                 :port port
+                 :port port-arg
                  :max 1
                  :require '(:user :secret))))
     (when found

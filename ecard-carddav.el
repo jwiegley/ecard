@@ -556,27 +556,45 @@ warning even on Emacs builds where the global default is permissive."
 
 (defun ecard-carddav--request-with-retry (method url auth &optional body content-type headers)
   "Make HTTP request with automatic retry on failure.
-Uses exponential backoff strategy.
-Returns response buffer or signals error."
+Uses exponential backoff for 5xx; for 401 attempts a one-shot
+auth refresh (H-SEC-4) before retrying so OAuth tokens that have
+silently expired are renewed without forcing the user to reconnect.
+Returns response buffer or signals `ecard-carddav-http-error'."
   (let ((retries 0)
         (delay ecard-carddav-retry-delay)
+        (auth-refreshed nil)
         (buffer nil)
         (last-error nil))
     (while (and (< retries ecard-carddav-max-retries)
                 (not buffer))
       (condition-case err
-          (progn
-            (setq buffer (ecard-carddav--request method url auth body content-type headers))
-            ;; Check for server errors that should be retried
-            (let ((status (ecard-carddav--get-http-status buffer)))
-              (when (and status (>= status 500) (< status 600))
-                (kill-buffer buffer)
-                (setq buffer nil)
-                (setq last-error (list 'http-error status))
-                (setq retries (1+ retries))
-                (when (< retries ecard-carddav-max-retries)
-                  (sleep-for delay)
-                  (setq delay (* delay 2))))))
+          (let* ((response-buffer (ecard-carddav--request
+                                   method url auth body content-type headers))
+                 (status (ecard-carddav--get-http-status response-buffer)))
+            (cond
+             ((and status (= status 401)
+                   (not auth-refreshed)
+                   auth
+                   (fboundp 'ecard-carddav-auth-refresh))
+              (kill-buffer response-buffer)
+              (setq auth-refreshed t)
+              (condition-case _err
+                  (setq auth (ecard-carddav-auth-refresh auth))
+                (ecard-carddav-auth-error
+                 ;; Refresh failed -- treat as a hard 401, surface it.
+                 (setq buffer nil)
+                 (setq last-error (list 'http-error 401))
+                 (setq retries ecard-carddav-max-retries)))
+              (setq retries (1+ retries)))
+             ((and status (>= status 500) (< status 600))
+              (kill-buffer response-buffer)
+              (setq last-error (list 'http-error status))
+              (setq retries (1+ retries))
+              (when (< retries ecard-carddav-max-retries)
+                (sleep-for delay)
+                (setq delay (* delay 2))))
+             (t
+              (setq buffer response-buffer))))
         (error
          (setq last-error err)
          (setq retries (1+ retries))

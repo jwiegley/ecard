@@ -71,9 +71,23 @@
   :group 'ecard-tools)
 
 (defcustom ecard-tools-openai-api-key nil
-  "OpenAI API key for AI features."
+  "Source for the OpenAI API key.
+
+May be:
+* nil -- AI features are disabled.
+* a function returning the key string at call time -- the recommended
+  shape (e.g. an `auth-source-search' lambda).  The value is fetched
+  lazily so the key is never persisted to `custom-file'.
+* a string -- discouraged.  Customizing this slot via
+  `M-x customize-variable' would write the literal key into
+  `custom-file', a long-lived plaintext credential leak.
+
+Use `ecard-tools--get-openai-api-key' to read the resolved value;
+that helper handles the function-vs-string distinction."
   :type '(choice (const :tag "Not set" nil)
-                 (string :tag "API Key"))
+                 (function :tag "Function returning key (recommended; e.g. auth-source closure)")
+                 (string :tag "API Key (NOT recommended -- writes plaintext to custom-file)"))
+  :risky t
   :group 'ecard-tools)
 
 (defcustom ecard-tools-openai-model "gpt-3.5-turbo"
@@ -84,16 +98,40 @@
   :group 'ecard-tools)
 
 (defcustom ecard-tools-serper-api-key nil
-  "Serper API key for web search."
+  "Source for the Serper API key.  See `ecard-tools-openai-api-key' for
+the supported shapes (function preferred over plaintext string)."
   :type '(choice (const :tag "Not set" nil)
+                 (function :tag "Function returning key")
                  (string :tag "API Key"))
+  :risky t
   :group 'ecard-tools)
 
 (defcustom ecard-tools-tavily-api-key nil
-  "Tavily API key for web search."
+  "Source for the Tavily API key.  See `ecard-tools-openai-api-key' for
+the supported shapes (function preferred over plaintext string)."
   :type '(choice (const :tag "Not set" nil)
+                 (function :tag "Function returning key")
                  (string :tag "API Key"))
+  :risky t
   :group 'ecard-tools)
+
+(defun ecard-tools--resolve-api-key (key-or-fn)
+  "Return the resolved API key from KEY-OR-FN.
+A function is called and its return value used; a string is returned
+verbatim; nil and other shapes return nil."
+  (cond
+   ((functionp key-or-fn) (funcall key-or-fn))
+   ((stringp key-or-fn) key-or-fn)))
+
+(defun ecard-tools--get-openai-api-key ()
+  "Return the OpenAI API key, resolved through `auth-source' if needed."
+  (or (ecard-tools--resolve-api-key ecard-tools-openai-api-key)
+      (let ((auth (auth-source-search :host "api.openai.com"
+                                      :max 1)))
+        (when auth
+          (let ((s (plist-get (car auth) :secret)))
+            (cond ((functionp s) (funcall s))
+                  ((stringp s) s)))))))
 
 (defcustom ecard-tools-trash-keywords
   '("spam" "junk" "newsletter" "noreply" "no-reply" "donotreply"
@@ -806,8 +844,10 @@ Simple implementation using Levenshtein distance ratio."
 Requires OpenAI API key to be set."
   (interactive "DDirectory: \nnSimilarity threshold (0.8): ")
 
-  (unless ecard-tools-openai-api-key
-    (user-error "OpenAI API key not set. Set `ecard-tools-openai-api-key'"))
+  (unless (ecard-tools--get-openai-api-key)
+    (user-error "OpenAI API key not set. \
+Configure `ecard-tools-openai-api-key' as a function returning the key, \
+or store it under `:host \"api.openai.com\"' in auth-source."))
 
   (let* ((threshold (or threshold ecard-tools-similarity-threshold))
          (result (ecard-tools-read-directory directory))
@@ -918,8 +958,11 @@ Should these contacts be merged? Reply with 'Yes' or 'No' followed by brief reas
                                (content . ,prompt))])
                  (temperature . 0.3)
                  (max_tokens . 150)))
-         (headers `(("Authorization" . ,(format "Bearer %s" ecard-tools-openai-api-key))))
-         (response (ecard-tools-http-post url data headers)))
+         (api-key (ecard-tools--get-openai-api-key))
+         (headers (when api-key
+                    `(("Authorization" . ,(format "Bearer %s" api-key)))))
+         (response (and api-key
+                        (ecard-tools-http-post url data headers))))
 
     (if (ecard-tools-http-response-error response)
         (progn
