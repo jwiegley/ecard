@@ -1,0 +1,25 @@
+ecard-widget.el
+  f65bdb2513851dfd 550-569,573-580,584-585,602-606,608,613-624
+ecard-widget-test.el
+  f65bdb2513851dfd 512-561
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.3.5",
+  "base_commit_sha": "7942363fda3001e7b1023ddc3fa195d6bafbde80",
+  "prompts": {
+    "f65bdb2513851dfd": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "0d0ec4ab-1882-46fb-963d-9f430d72a2db",
+        "model": "claude-opus-4-7"
+      },
+      "human_author": "John Wiegley <johnw@newartisans.com>",
+      "messages": [],
+      "total_additions": 1374,
+      "total_deletions": 65,
+      "accepted_lines": 1355,
+      "overriden_lines": 0
+    }
+  }
+}
