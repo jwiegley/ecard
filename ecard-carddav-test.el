@@ -932,5 +932,27 @@ value per RFC 6578 §3.6."
              "<sync-token>http://example/ns/sync/42</sync-token>"
              body))))
 
+(ert-deftest ecard-carddav-test-h15-conflict-class-record-suffix ()
+  "H-CARDDAV-15: class is `ecard-carddav-sync-conflict-record', not
+`ecard-carddav-sync-conflict' (the latter is the error-condition
+symbol).  Sharing one symbol for `define-error' and `defclass' is
+fragile; this test pins the rename so an inadvertent revert is
+caught at test time."
+  ;; Class predicate exists under the new name
+  (should (fboundp 'ecard-carddav-sync-conflict-record-p))
+  ;; Constructor exists
+  (should (fboundp 'ecard-carddav-sync-conflict-record))
+  ;; Instance is a conflict-record.
+  (let ((rec (ecard-carddav-sync-conflict-record
+              :path "/tmp/x.vcf"
+              :local-etag "a"
+              :server-etag "b")))
+    (should (ecard-carddav-sync-conflict-record-p rec))
+    (should (string= (oref rec path) "/tmp/x.vcf"))
+    (should (string= (oref rec local-etag) "a"))
+    (should (string= (oref rec server-etag) "b")))
+  ;; The error condition still resolves under its original name.
+  (should (get 'ecard-carddav-sync-conflict 'error-conditions)))
+
 (provide 'ecard-carddav-tests)
 ;;; ecard-carddav-tests.el ends here

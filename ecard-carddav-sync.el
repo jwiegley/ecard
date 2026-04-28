@@ -111,7 +111,7 @@
             :documentation "Callback for manual conflict resolution."))
           "Synchronization manager for CardDAV address book.")
 
-(defclass ecard-carddav-sync-conflict ()
+(defclass ecard-carddav-sync-conflict-record ()
           ((path
             :initarg :path
             :initform nil
