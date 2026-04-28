@@ -486,13 +486,18 @@ Uses a single multiget request to fetch all vCards at once."
     ecard-sync--resource-cache))
 
 (defun ecard-sync--find-resource-by-uid (addressbook uid)
-  "Find resource in ADDRESSBOOK with matching UID.
-Returns resource object or nil."
-  (let ((uid-path (concat uid ".vcf"))
-        (entries (ecard-sync--ensure-resources addressbook)))
+  "Find resource in ADDRESSBOOK whose vCard's UID property equals UID.
+Returns the (resource . ecard) cons cell or nil.
+
+Path-based lookup is unreliable: CardDAV servers (Radicale, SOGo, Google)
+routinely synthesize resource filenames from internal IDs that have no
+relationship to the vCard's UID, so a path suffix match is at best
+coincidental and at worst silently merges the wrong vCard into a local
+contact (RFC 6350 §6.7.6, RFC 6352 §3)."
+  (let ((entries (ecard-sync--ensure-resources addressbook)))
     (cl-find-if (lambda (entry)
-                  (let ((r (car entry)))
-                    (string-suffix-p uid-path (oref r path))))
+                  (let ((vc-uid (ecard-get-property-value (cdr entry) 'uid)))
+                    (and vc-uid (string= vc-uid uid))))
                 entries)))
 
 (defun ecard-sync--find-resource-by-fn (addressbook fn)
@@ -589,6 +594,25 @@ When nil, the server is authoritative with the same logic reversed."
 
     merged))
 
+(defun ecard-sync--replace-cached-resource (old-resource new-resource)
+  "Replace OLD-RESOURCE in `ecard-sync--resource-cache' with NEW-RESOURCE.
+NEW-RESOURCE carries the fresh ETag returned by the just-completed PUT.
+If OLD-RESOURCE is nil (a freshly-created vCard), NEW-RESOURCE is appended.
+Without this, subsequent iterations of `ecard-sync-all-entries' would see
+the pre-upload snapshot and either issue stale-ETag PUTs (412) or compare
+against pre-PUT data, costing idempotency."
+  (when (consp ecard-sync--resource-cache)
+    (let ((new-entry (cons new-resource (oref new-resource ecard))))
+      (if (null old-resource)
+          (setq ecard-sync--resource-cache
+                (append ecard-sync--resource-cache (list new-entry)))
+        (setq ecard-sync--resource-cache
+              (mapcar (lambda (entry)
+                        (if (eq (car entry) old-resource)
+                            new-entry
+                          entry))
+                      ecard-sync--resource-cache))))))
+
 ;;; Sync command
 
 ;;;###autoload
@@ -670,49 +694,81 @@ is changed to match the server's UID."
         ;; Ensure UID is set
         (ecard-set-property final-vc 'uid uid)
 
-        ;; Upload to server unconditionally — the SYNCED/REV comparison
-        ;; has already determined the correct merge direction.
-        ;; Preserve the original line ending style; new cards use CRLF.
-        (let ((path (if server-resource
-                        (oref server-resource url)
-                      (concat uid ".vcf")))
-              (le (if server-resource
-                      (oref server-resource line-endings)
-                    'crlf)))
-          (ecard-carddav-put-ecard addressbook path final-vc nil le))
+        ;; Upload to server.  Pass the cached ETag so the server can
+        ;; reject our PUT with 412 if another client wrote since we
+        ;; fetched, and so create-PUTs carry If-None-Match: * inside
+        ;; ecard-carddav-put-ecard.  Replace the cached resource with
+        ;; the fresh one returned by the PUT so subsequent loop
+        ;; iterations see an up-to-date ETag (otherwise the next PUT
+        ;; in this session would be issued with a stale ETag and 412).
+        (let* ((path (if server-resource
+                         (oref server-resource url)
+                       (concat (url-hexify-string uid) ".vcf")))
+               (le (if server-resource
+                       (oref server-resource line-endings)
+                     'crlf))
+               (etag (and server-resource (oref server-resource etag)))
+               (new-resource
+                (ecard-carddav-put-ecard addressbook path final-vc etag le)))
+          (ecard-sync--replace-cached-resource server-resource new-resource))
 
-        ;; Update org entry
         (when update-org-id
           (org-set-property "ID" uid))
         (ecard-sync-ecard-to-org final-vc)
 
-        ;; Record sync timestamp (org-only, not sent to server)
         (org-back-to-heading t)
         (org-set-property "SYNCED"
                           (format-time-string "[%Y-%m-%d %a %H:%M]"))
 
         (message "Synced \"%s\": %s" local-fn action)))))
 
+(defcustom ecard-sync-error-budget 10
+  "Number of consecutive errors that abort `ecard-sync-all-entries'.
+Stops a runaway sync when the server is returning auth or transport
+failures uniformly, instead of hammering it once per heading."
+  :type 'integer
+  :group 'ecard-sync)
+
 ;;;###autoload
 (defun ecard-sync-all-entries ()
-  "Synchronize all org-contacts entries in current buffer."
+  "Synchronize all org-contacts entries in current buffer.
+
+Uses `org-map-entries' so that each call to `ecard-sync-entry' (which
+rewrites the heading and inserts properties) does not interact with the
+caller's iteration cursor.  Aborts after `ecard-sync-error-budget'
+consecutive failures so a downed or auth-broken server cannot drive an
+arbitrarily long retry storm."
   (interactive)
   (unless (derived-mode-p 'org-mode)
     (user-error "Not in org-mode buffer"))
-
-  (save-excursion
-    (goto-char (point-min))
-    (let ((count 0)
-          (errors 0))
-      (while (re-search-forward org-heading-regexp nil t)
-        (condition-case err
-            (progn
-              (ecard-sync-entry)
-              (setq count (1+ count)))
-          (error
-           (setq errors (1+ errors))
-           (message "Error syncing entry: %s" (error-message-string err)))))
-      (message "Synced %d entries (%d errors)" count errors))))
+  (let ((count 0)
+        (errors 0)
+        (consecutive-errors 0)
+        (aborted nil))
+    (save-excursion
+      (org-map-entries
+       (lambda ()
+         (unless aborted
+           (condition-case err
+               (progn
+                 (ecard-sync-entry)
+                 (setq count (1+ count)
+                       consecutive-errors 0))
+             (quit (setq aborted 'quit) (signal (car err) (cdr err)))
+             (error
+              (setq errors (1+ errors)
+                    consecutive-errors (1+ consecutive-errors))
+              (message "Error syncing entry: %s"
+                       (error-message-string err))
+              (when (>= consecutive-errors ecard-sync-error-budget)
+                (setq aborted 'budget))))))
+       nil 'file))
+    (cond
+     ((eq aborted 'budget)
+      (message "Sync aborted after %d consecutive errors (synced %d, errors %d)"
+               ecard-sync-error-budget count errors))
+     (t
+      (message "Synced %d entries (%d errors)" count errors)))))
 
 (provide 'ecard-sync)
 ;;; ecard-sync.el ends here

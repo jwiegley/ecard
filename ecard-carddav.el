@@ -450,13 +450,28 @@ Returns integer status code or nil."
 
 (defun ecard-carddav--get-http-header (buffer header-name)
   "Extract HTTP header HEADER-NAME from BUFFER.
-Returns header value or nil."
+Returns header value or nil.
+Header lookup is case-insensitive per RFC 7230 §3.2."
   (with-current-buffer buffer
     (goto-char (point-min))
-    (when (re-search-forward
-           (format "^%s: \\([^\r\n]*\\)" (regexp-quote header-name))
-           nil t)
-      (match-string 1))))
+    (let ((case-fold-search t))
+      (when (re-search-forward
+             (format "^%s: \\([^\r\n]*\\)" (regexp-quote header-name))
+             nil t)
+        (match-string 1)))))
+
+(defun ecard-carddav--normalize-etag (etag)
+  "Strip surrounding quotes and an optional `W/' weak prefix from ETAG.
+Returns the bare opaque value used for comparison.  RFC 7232 §2.3 defines
+ETags as either a strong form `\"opaque\"' or a weak form `W/\"opaque\"';
+servers and proxies vary between the two for a single resource, and naive
+trimming would leave the `W/' prefix in place and break later If-Match
+comparisons.  Returns nil for nil input."
+  (when etag
+    (let ((trimmed (string-trim etag)))
+      (when (string-match "\\`W/" trimmed)
+        (setq trimmed (substring trimmed 2)))
+      (string-trim trimmed "\"" "\""))))
 
 (defun ecard-carddav--request (method url auth &optional body content-type headers)
   "Make HTTP request with METHOD to URL using AUTH.
@@ -767,9 +782,8 @@ Returns list of `ecard-carddav-resource' objects."
             (unless is-collection
               (let* ((etag-node (when prop (ecard-carddav--dom-by-tag-qname (car prop) 'getetag
                                                                             ecard-carddav-ns-dav)))
-                     (etag (when etag-node (dom-text (car etag-node))))
-                     ;; Remove quotes from ETag if present
-                     (etag (when etag (string-trim etag "\"" "\"")))
+                     (etag-raw (when etag-node (dom-text (car etag-node))))
+                     (etag (ecard-carddav--normalize-etag etag-raw))
                      (path (url-filename (url-generic-parse-url url))))
                 (push (ecard-carddav-resource
                        :addressbook addressbook
@@ -801,8 +815,7 @@ Signals error if resource not found."
                                   (decode-coding-string
                                    (buffer-substring (point) (point-max))
                                    'utf-8)))))
-              (when etag
-                (setq etag (string-trim etag "\"" "\"")))
+              (setq etag (ecard-carddav--normalize-etag etag))
               (let ((ecard-obj (ecard-compat-parse ecard-data))
                     (le (if (and ecard-data (string-match-p "\r\n" ecard-data))
                             'crlf 'lf)))
@@ -826,13 +839,19 @@ Signals error if resource not found."
                                             &optional etag line-endings)
   "Create or update vCard resource at PATH-OR-URL in ADDRESSBOOK.
 VCARD-OBJ is the ecard object to store.
-ETAG is optional - if provided, uses If-Match for concurrency control.
+
+ETAG controls concurrency semantics, per RFC 6352 §6.3.2:
+  non-nil -> update only if server ETag matches (`If-Match: <etag>')
+  nil     -> create only if resource does not yet exist (`If-None-Match: *')
+Both forms cause the server to return 412 Precondition Failed instead of
+silently overwriting; that condition is reported as `ecard-carddav-conflict-error'.
+
 LINE-ENDINGS controls the line ending style of the uploaded data:
   `crlf' - use CRLF (RFC 6350 standard, the default)
   `lf'   - convert to LF (for servers that store LF on disk)
   nil    - same as `crlf'
+
 Returns updated `ecard-carddav-resource' object.
-Signals conflict error if ETAG doesn't match.
 
 The vCard version used for serialization is determined by:
 1. Addressbook's :version slot (if set)
@@ -845,12 +864,9 @@ servers that only support vCard 3.0 (e.g., Radicale)."
          (url (if (string-prefix-p "http" path-or-url)
                   path-or-url
                 (ecard-carddav--resolve-url path-or-url (oref addressbook url))))
-         ;; Determine version: addressbook > server > "4.0" default
          (version (or (oref addressbook version)
                       (oref server version)
                       "4.0"))
-         ;; Serialize vCard.  ecard-serialize produces RFC 6350 CRLF.
-         ;; Convert to LF only when the original data used LF.
          (serialized (if (string= version "3.0")
                          (ecard-compat-serialize ecard-obj)
                        (ecard-serialize ecard-obj)))
@@ -859,8 +875,14 @@ servers that only support vCard 3.0 (e.g., Radicale)."
                           (replace-regexp-in-string "\r\n" "\n" serialized)
                         serialized)
                       'utf-8))
-         (headers (when etag
-                    (list (cons "If-Match" (format "\"%s\"" etag)))))
+         ;; RFC 6352 §6.3.2: a create-PUT must carry If-None-Match: * so
+         ;; that two clients picking the same UID-derived path cannot
+         ;; silently clobber each other.  An update-PUT must carry the
+         ;; last-known ETag so that a concurrent edit on the server is
+         ;; detected (412) instead of overwritten.
+         (headers (if etag
+                      (list (cons "If-Match" (format "\"%s\"" etag)))
+                    (list (cons "If-None-Match" "*"))))
          (buffer (ecard-carddav--request-with-retry
                   "PUT" url auth ecard-data "text/vcard; charset=utf-8" headers)))
     (unwind-protect
@@ -869,7 +891,7 @@ servers that only support vCard 3.0 (e.g., Radicale)."
            ((or (= status 201) (= status 204))
             (let ((new-etag (ecard-carddav--get-http-header buffer "ETag")))
               (when new-etag
-                (setq new-etag (string-trim new-etag "\"" "\"")))
+                (setq new-etag (ecard-carddav--normalize-etag new-etag)))
               (ecard-carddav-resource
                :addressbook addressbook
                :url url
@@ -879,7 +901,10 @@ servers that only support vCard 3.0 (e.g., Radicale)."
                :ecard-data ecard-data)))
            ((= status 412)
             (signal 'ecard-carddav-conflict-error
-                    (list "ETag mismatch - resource modified" url)))
+                    (list (if etag
+                              "ETag mismatch - resource modified by another client"
+                            "Resource already exists - refusing to overwrite")
+                          url)))
            (t
             (signal 'ecard-carddav-http-error
                     (list "Failed to put resource" status url)))))
@@ -1088,9 +1113,7 @@ Returns list of `ecard-carddav-resource' objects with ecard data populated."
                  (ecard-data (when address-data-node (dom-text (car address-data-node)))))
 
             (when ecard-data
-              ;; Remove quotes from ETag if present
-              (when etag
-                (setq etag (string-trim etag "\"" "\"")))
+              (setq etag (ecard-carddav--normalize-etag etag))
 
               ;; Parse vCard data
               (condition-case err

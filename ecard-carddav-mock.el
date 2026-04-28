@@ -385,14 +385,23 @@ Returns parsed XML s-expression."
               :headers '()
               :body "Not Found")))))
 
-(defun ecard-carddav-mock--handle-put (mock path body if-match)
-  "Handle PUT request for MOCK server at PATH with BODY and IF-MATCH."
+(defun ecard-carddav-mock--handle-put (mock path body if-match &optional if-none-match)
+  "Handle PUT request for MOCK server at PATH with BODY.
+IF-MATCH and IF-NONE-MATCH carry the corresponding HTTP precondition
+headers.  IF-NONE-MATCH is honored only for the wildcard form `*' (per
+RFC 6352 §6.3.2 the create-only sentinel)."
   (let ((addressbook (ecard-carddav-mock--find-addressbook-for-path mock path)))
     (unless addressbook
       (signal 'error (list "Address book not found for path" path)))
 
     (let ((resource (gethash path (oref addressbook resources))))
-      ;; Check If-Match if provided
+      ;; If-None-Match: * means "create only" — refuse if resource exists.
+      (when (and if-none-match
+                 (string= (string-trim if-none-match) "*")
+                 resource)
+        (signal 'error (list "Resource exists" path)))
+
+      ;; If-Match: <etag> means "update only if ETag still matches".
       (when (and if-match resource)
         (let ((expected-etag (string-trim if-match "\"" "\""))
               (current-etag (oref resource etag)))
@@ -600,20 +609,21 @@ Returns parsed XML s-expression."
          (headers url-request-extra-headers)
          (depth (cdr (assoc "Depth" headers)))
          (if-match (cdr (assoc "If-Match" headers)))
+         (if-none-match (cdr (assoc "If-None-Match" headers)))
          (response (condition-case err
                        (pcase method
                          ("OPTIONS" (ecard-carddav-mock--handle-options mock path))
                          ("PROPFIND" (ecard-carddav-mock--handle-propfind mock path depth body))
                          ("GET" (ecard-carddav-mock--handle-get mock path))
-                         ("PUT" (ecard-carddav-mock--handle-put mock path body if-match))
+                         ("PUT" (ecard-carddav-mock--handle-put mock path body if-match if-none-match))
                          ("DELETE" (ecard-carddav-mock--handle-delete mock path if-match))
                          ("REPORT" (ecard-carddav-mock--handle-report mock path body))
                          (_ (list :status 405 :headers '() :body "Method Not Allowed")))
                      (error
-                      ;; Log error for debugging
                       (message "Mock server error: %S" err)
                       (pcase (car (cdr err))
                         ("ETag mismatch" (list :status 412 :headers '() :body "Precondition Failed"))
+                        ("Resource exists" (list :status 412 :headers '() :body "Precondition Failed"))
                         ("Resource not found" (list :status 404 :headers '() :body "Not Found"))
                         ("Address book not found" (list :status 404 :headers '() :body "Not Found"))
                         (_ (list :status 500 :headers '() :body (format "Error: %s" err))))))))

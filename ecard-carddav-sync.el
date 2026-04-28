@@ -397,8 +397,7 @@ Returns plist with :added :modified :deleted paths."
                        (etag (when etag-node (dom-text (car etag-node))))
                        (cached (ecard-carddav-sync--load-from-cache sync path)))
 
-                  (when etag
-                    (setq etag (string-trim etag "\"" "\"")))
+                  (setq etag (ecard-carddav--normalize-etag etag))
 
                   (cond
                    ((not cached)
@@ -485,8 +484,7 @@ BASE-URL is used to resolve relative URLs."
           (let* ((url (ecard-carddav--resolve-url href base-url))
                  (path (url-filename (url-generic-parse-url url))))
 
-            (when etag
-              (setq etag (string-trim etag "\"" "\"")))
+            (setq etag (ecard-carddav--normalize-etag etag))
 
             (condition-case err
                 (let ((ecard-obj (ecard-compat-parse ecard-data)))

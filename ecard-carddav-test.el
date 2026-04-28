@@ -787,5 +787,54 @@ able to list resources by assuming all child items are vCards."
               (should (string= "Important contact" (ecard-get-property-value new-ecard 'note)))))))
     (ecard-carddav-test--teardown)))
 
+;;; Concurrency / ETag tests (C9, C10, C11)
+
+(ert-deftest ecard-carddav-test-put-create-uses-if-none-match ()
+  "C9: a create-PUT (etag = nil) must refuse to overwrite an existing resource.
+RFC 6352 §6.3.2 requires `If-None-Match: *' on creating PUTs so two
+clients picking the same path cannot silently clobber each other."
+  (ecard-carddav-test--setup)
+  (unwind-protect
+      (let* ((auth (ecard-carddav-auth-basic-create
+                    :username "user" :password "pass"))
+             (server (ecard-carddav-server-create
+                      :url "https://test.example.com" :auth auth))
+             (ab (car (ecard-carddav-discover-addressbooks server)))
+             (path "/addressbooks/user/contacts/dup.vcf")
+             (e1 (ecard-carddav-test--create-test-ecard "Alice"))
+             (e2 (ecard-carddav-test--create-test-ecard "Bob")))
+        (should (ecard-carddav-put-ecard ab path e1))
+        (should-error
+         (ecard-carddav-put-ecard ab path e2)
+         :type 'ecard-carddav-conflict-error))
+    (ecard-carddav-test--teardown)))
+
+(ert-deftest ecard-carddav-test-put-update-uses-if-match ()
+  "C10: an update-PUT must include If-Match and reject stale ETags."
+  (ecard-carddav-test--setup)
+  (unwind-protect
+      (let* ((auth (ecard-carddav-auth-basic-create
+                    :username "user" :password "pass"))
+             (server (ecard-carddav-server-create
+                      :url "https://test.example.com" :auth auth))
+             (ab (car (ecard-carddav-discover-addressbooks server)))
+             (path "/addressbooks/user/contacts/upd.vcf")
+             (e1 (ecard-carddav-test--create-test-ecard "Carol"))
+             (resource (ecard-carddav-put-ecard ab path e1))
+             (etag (oref resource etag)))
+        (should etag)
+        (should (ecard-carddav-put-ecard ab path e1 etag))
+        (should-error
+         (ecard-carddav-put-ecard ab path e1 "stale-etag-zzz")
+         :type 'ecard-carddav-conflict-error))
+    (ecard-carddav-test--teardown)))
+
+(ert-deftest ecard-carddav-test-normalize-etag-strips-weak ()
+  "H-CARDDAV-16: weak-ETag prefix `W/' must be stripped before comparison."
+  (should (equal (ecard-carddav--normalize-etag "\"abc123\"") "abc123"))
+  (should (equal (ecard-carddav--normalize-etag "W/\"abc123\"") "abc123"))
+  (should (equal (ecard-carddav--normalize-etag " W/\"abc\" ") "abc"))
+  (should (null (ecard-carddav--normalize-etag nil))))
+
 (provide 'ecard-carddav-tests)
 ;;; ecard-carddav-tests.el ends here
