@@ -482,7 +482,10 @@ Org ID uses plain UUID, vCard UID has urn:uuid: prefix, round-trip preserves bot
                     (ecard-get-property-value vc 'nickname))))))
 
 (ert-deftest ecard-org-test-address-home ()
-  "Test ADDRESS_HOME structured property."
+  "Test ADDRESS_HOME structured property.
+After H-ORG-15, all 7 components survive (PO box + extended are
+empty for this fixture, so leading two slots are kept as empty
+strings rather than dropped)."
   (ecard-org-test-with-temp-org-buffer ecard-org-test-structured-address
                                        (let* ((vc (ecard-org-entry-to-ecard))
                                               (adr-props (ecard-adr vc))
@@ -490,8 +493,7 @@ Org ID uses plain UUID, vCard UID has urn:uuid: prefix, round-trip preserves bot
                                                                       (ecard-org-test--property-has-parameter-p p "TYPE" "home"))
                                                                     adr-props)))
                                          (should home-adr)
-                                         ;; The parser splits on semicolons - empty components are dropped by split-string
-                                         (should (equal '("123 Main St" "Anytown" "CA" "12345" "USA")
+                                         (should (equal '("" "" "123 Main St" "Anytown" "CA" "12345" "USA")
                                                         (ecard-property-value home-adr))))))
 
 (ert-deftest ecard-org-test-address-work ()
@@ -801,14 +803,19 @@ iterating."
                  (string= "email2@example.com" (ecard-get-property-value vc 'email)))))))
 
 (ert-deftest ecard-org-test-unknown-properties-export-enabled ()
-  "Test unknown properties exported as X-ORG-* when enabled."
+  "After H-ORG-11, unknown Org properties survive into the vCard's
+`:extended' alist as X-ORG-NAME entries."
   (let ((ecard-org-export-unknown-properties t))
     (ecard-org-test-with-temp-org-buffer
      "* Test\n:PROPERTIES:\n:VCARD: t\n:CUSTOM_FIELD: custom value\n:END:\n"
-     ;; NOTE: Current implementation has a bug - ecard-add-property doesn't work for X-* properties
-     ;; This test documents the current (broken) behavior
-     ;; The function tries to add X-ORG-CUSTOM_FIELD but ecard-add-property fails for X-* properties
-     (should-error (ecard-org-entry-to-ecard) :type 'invalid-slot-name))))
+     (let* ((vc (ecard-org-entry-to-ecard))
+            (extended (ecard-extended vc)))
+       (should vc)
+       (should extended)
+       (let ((entry (assoc "X-ORG-CUSTOM_FIELD" extended)))
+         (should entry)
+         (let ((prop (car (cdr entry))))
+           (should (string= "custom value" (ecard-property-value prop)))))))))
 
 (ert-deftest ecard-org-test-unknown-properties-export-disabled ()
   "Test unknown properties not exported when disabled."
@@ -914,13 +921,16 @@ iterating."
       (should-not (string-match-p ":VCARD: t" (ecard-org-ecard-to-entry vc 1))))))
 
 (ert-deftest ecard-org-test-toggle-export-unknown-properties ()
-  "Test toggling export-unknown-properties setting."
-  ;; With export - currently broken due to ecard-add-property not supporting X-* properties
+  "Test toggling export-unknown-properties setting.
+After H-ORG-11 the export path actually works rather than erroring."
+  ;; With export - the unknown property lands in :extended as X-ORG-CUSTOM.
   (let ((ecard-org-export-unknown-properties t))
     (ecard-org-test-with-temp-org-buffer
      "* Test\n:PROPERTIES:\n:VCARD: t\n:CUSTOM: value\n:END:\n"
-     (should-error (ecard-org-entry-to-ecard) :type 'invalid-slot-name)))
-  ;; Without export - should work
+     (let ((vc (ecard-org-entry-to-ecard)))
+       (should vc)
+       (should (assoc "X-ORG-CUSTOM" (ecard-extended vc))))))
+  ;; Without export - the :extended slot stays empty.
   (let ((ecard-org-export-unknown-properties nil))
     (ecard-org-test-with-temp-org-buffer
      "* Test\n:PROPERTIES:\n:VCARD: t\n:CUSTOM: value\n:END:\n"
@@ -1477,6 +1487,230 @@ END:VCARD"))
                                (ecard-get-property-value vc2 'email)))
               (should (string= (ecard-get-property-value vc1 'title)
                                (ecard-get-property-value vc2 'title))))))))))
+
+;;; H-ORG-8: auto-generate UID
+
+(ert-deftest ecard-org-test-auto-generate-uid-stamps-id ()
+  "When `ecard-org-auto-generate-uid' is non-nil, the heading gains
+an `:ID:' property and the resulting vCard carries a urn:uuid: UID,
+so a round-trip does not produce a fresh UUID every time.
+`org-id-get-create' refuses to run in non-file buffers, so the test
+uses a real on-disk file."
+  (let ((temp-file (make-temp-file "ecard-org-test-uid" nil ".org"))
+        (ecard-org-auto-generate-uid t))
+    (unwind-protect
+        (with-current-buffer (find-file-noselect temp-file)
+          (org-mode)
+          (insert "* Stable Id
+:PROPERTIES:
+:VCARD: t
+:EMAIL: stable@example.com
+:END:
+")
+          (goto-char (point-min))
+          (let ((vc (ecard-org-entry-to-ecard)))
+            (should vc)
+            (let ((uid (ecard-get-property-value vc 'uid)))
+              (should uid)
+              (should (string-prefix-p "urn:uuid:" uid)))
+            (let* ((uid1 (ecard-get-property-value vc 'uid))
+                   (vc2 (ecard-org-entry-to-ecard))
+                   (uid2 (ecard-get-property-value vc2 'uid)))
+              (should (string= uid1 uid2))))
+          (set-buffer-modified-p nil)
+          (kill-buffer))
+      (when (file-exists-p temp-file)
+        (delete-file temp-file)))))
+
+(ert-deftest ecard-org-test-auto-generate-uid-disabled ()
+  "Toggling `ecard-org-auto-generate-uid' to nil leaves the entry alone."
+  (let ((ecard-org-auto-generate-uid nil))
+    (ecard-org-test-with-temp-org-buffer
+     "* No Id
+:PROPERTIES:
+:VCARD: t
+:EMAIL: noid@example.com
+:END:
+"
+     (let ((vc (ecard-org-entry-to-ecard)))
+       (should vc)
+       (should-not (ecard-get-property-value vc 'uid))))))
+
+;;; H-ORG-9: BDAY date format conversion
+
+(ert-deftest ecard-org-test-bday-org-timestamp-to-rfc-date ()
+  "An Org-style BDAY (`<1990-05-15 Wed>') is rewritten to YYYYMMDD."
+  (ecard-org-test-with-temp-org-buffer
+   "* Birthday
+:PROPERTIES:
+:VCARD: t
+:BDAY: <1990-05-15 Wed>
+:END:
+"
+   (let ((vc (ecard-org-entry-to-ecard)))
+     (should vc)
+     (should (string= "19900515"
+                      (ecard-get-property-value vc 'bday))))))
+
+(ert-deftest ecard-org-test-bday-iso-date-converted ()
+  "An ISO date `1990-05-15' converts to canonical YYYYMMDD."
+  (ecard-org-test-with-temp-org-buffer
+   "* Iso
+:PROPERTIES:
+:VCARD: t
+:BDAY: 1990-05-15
+:END:
+"
+   (let ((vc (ecard-org-entry-to-ecard)))
+     (should vc)
+     (should (string= "19900515"
+                      (ecard-get-property-value vc 'bday))))))
+
+(ert-deftest ecard-org-test-bday-rfc-form-survives ()
+  "Already-canonical YYYYMMDD passes through unchanged."
+  (ecard-org-test-with-temp-org-buffer
+   "* Rfc
+:PROPERTIES:
+:VCARD: t
+:BDAY: 19900515
+:END:
+"
+   (let ((vc (ecard-org-entry-to-ecard)))
+     (should vc)
+     (should (string= "19900515"
+                      (ecard-get-property-value vc 'bday))))))
+
+(ert-deftest ecard-org-test-bday-vcard-to-org-friendly ()
+  "On the way back, vCard `19900515' presents as `1990-05-15' for Org."
+  (let* ((vc (ecard-create :fn "Birthday")))
+    (ecard-set-property vc 'bday "19900515")
+    (let ((entry (ecard-org-ecard-to-entry vc 1)))
+      (should (string-match-p ":BDAY: 1990-05-15" entry)))))
+
+;;; H-ORG-10: LOCATION free-text rejected, geo: URI accepted
+
+(ert-deftest ecard-org-test-location-geo-uri-accepted ()
+  "A `geo:lat,lon' string is accepted as the GEO value."
+  (ecard-org-test-with-temp-org-buffer
+   "* Geo
+:PROPERTIES:
+:VCARD: t
+:LOCATION: geo:46.772673,-71.282945
+:END:
+"
+   (let ((vc (ecard-org-entry-to-ecard)))
+     (should vc)
+     (should (string= "geo:46.772673,-71.282945"
+                      (ecard-get-property-value vc 'geo))))))
+
+(ert-deftest ecard-org-test-location-bare-coords-upgraded ()
+  "Bare `lat,lon' is upgraded to a proper `geo:' URI."
+  (ecard-org-test-with-temp-org-buffer
+   "* Bare
+:PROPERTIES:
+:VCARD: t
+:LOCATION: 46.772673,-71.282945
+:END:
+"
+   (let ((vc (ecard-org-entry-to-ecard)))
+     (should vc)
+     (should (string= "geo:46.772673,-71.282945"
+                      (ecard-get-property-value vc 'geo))))))
+
+(ert-deftest ecard-org-test-location-free-text-rejected ()
+  "Free-text :LOCATION: must NOT silently land in GEO."
+  (ecard-org-test-with-temp-org-buffer
+   "* Free
+:PROPERTIES:
+:VCARD: t
+:LOCATION: Conference Room B
+:END:
+"
+   (let ((vc (ecard-org-entry-to-ecard)))
+     (should vc)
+     (should-not (ecard-get-property-value vc 'geo)))))
+
+;;; H-ORG-11: X-* export goes through :extended slot
+
+(ert-deftest ecard-org-test-export-x-org-into-extended ()
+  "An unmapped Org property exports to `:extended' as X-ORG-NAME."
+  (let ((ecard-org-export-unknown-properties t))
+    (ecard-org-test-with-temp-org-buffer
+     "* Has Custom
+:PROPERTIES:
+:VCARD: t
+:CUSTOM: hello
+:END:
+"
+     (let* ((vc (ecard-org-entry-to-ecard))
+            (extended (ecard-extended vc))
+            (entry (assoc "X-ORG-CUSTOM" extended)))
+       (should vc)
+       (should entry)
+       (should (string= "hello"
+                        (ecard-property-value (car (cdr entry)))))))))
+
+(ert-deftest ecard-org-test-export-x-prefixed-name-not-rewrapped ()
+  "An Org property already named X-FOO must export as X-FOO,
+not as X-ORG-X-FOO."
+  (let ((ecard-org-export-unknown-properties t))
+    (ecard-org-test-with-temp-org-buffer
+     "* Pref
+:PROPERTIES:
+:VCARD: t
+:X-WEBSITE: https://example.com
+:END:
+"
+     (let ((extended (ecard-extended (ecard-org-entry-to-ecard))))
+       (should (assoc "X-WEBSITE" extended))
+       (should-not (assoc "X-ORG-X-WEBSITE" extended))))))
+
+;;; H-ORG-12: import iterates :extended properties
+
+(ert-deftest ecard-org-test-import-extended-survives ()
+  "X-* properties on an imported vCard reach Org as `:KEY: value'."
+  (let ((vc (ecard-create :fn "Has X-Name"))
+        (ecard-org-import-unmapped-properties t))
+    (setf (ecard-extended vc)
+          (list (cons "X-PRONOUNS"
+                      (list (ecard-property
+                             :name "X-PRONOUNS"
+                             :value "she/her")))))
+    (let ((entry (ecard-org-ecard-to-entry vc 1)))
+      (should (string-match-p ":X-PRONOUNS: she/her" entry)))))
+
+;;; H-ORG-15: ADR/N components survive split without OMIT-NULLS
+
+(ert-deftest ecard-org-test-adr-leading-empty-components-survive ()
+  "ADR with empty leading components must keep all 7 fields.
+A street address without PO box / extended-address keeps the
+canonical 7-component layout instead of being shifted leftward by
+two."
+  (ecard-org-test-with-temp-org-buffer
+   "* Empty Leading
+:PROPERTIES:
+:VCARD: t
+:ADDRESS_HOME: ;;Main St;Town;CA;12345;USA
+:END:
+"
+   (let* ((vc (ecard-org-entry-to-ecard))
+          (adr-prop (car (ecard-adr vc))))
+     (should adr-prop)
+     (should (= 7 (length (ecard-property-value adr-prop)))))))
+
+(ert-deftest ecard-org-test-n-leading-empty-components-survive ()
+  "N with empty leading components must keep all 5 fields."
+  (ecard-org-test-with-temp-org-buffer
+   "* No Family
+:PROPERTIES:
+:VCARD: t
+:N: ;Jane;;;
+:END:
+"
+   (let ((vc (ecard-org-entry-to-ecard)))
+     (should vc)
+     (should (equal '("" "Jane" "" "" "")
+                    (ecard-get-property-value vc 'n))))))
 
 ;;; H-ORG-3: TYPE parameter set semantics + most-specific mapping wins
 

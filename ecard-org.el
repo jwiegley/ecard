@@ -95,6 +95,7 @@
     ("PHONE_HOME" tel (("TYPE" . "home,voice")))
     ("FAX" tel (("TYPE" . "fax")))
     ("FAX_WORK" tel (("TYPE" . "work,fax")))
+    ("ADDRESS" adr nil)
     ("ADDRESS_HOME" adr (("TYPE" . "home")))
     ("ADDRESS_WORK" adr (("TYPE" . "work")))
     ("ORG" org nil)
@@ -105,6 +106,7 @@
     ("BDAY" bday nil)
     ("NICKNAME" nickname nil)
     ("ANNIVERSARY" anniversary nil)
+    ("REV" rev nil)
     ("CATEGORIES" categories nil)
     ("LOCATION" geo nil))
   "Mapping between Org properties and vCard properties.
@@ -154,6 +156,28 @@ When nil, entries with contact-like properties are auto-detected."
   :type 'boolean
   :group 'ecard-org)
 
+(defcustom ecard-org-auto-generate-uid t
+  "When non-nil, ensure every exported Org contact has a stable UID.
+On Org-to-vCard conversion, if the entry has no `:ID:' property and
+no UID property already set, `org-id-get-create' is invoked so the
+heading gains a permanent identifier (and the resulting vCard has a
+matching UID:urn:uuid:... line).  Without an ID, every export-import
+round-trip produces a brand-new UID and downstream consumers see the
+same person twice (H-ORG-8).  Set to nil to leave entries untouched."
+  :type 'boolean
+  :group 'ecard-org)
+
+(defcustom ecard-org-inherit-properties nil
+  "When non-nil, look up Org properties with inheritance.
+Org allows a parent heading to provide values that child headings
+\"inherit\" via `org-use-property-inheritance'.  Without this option
+contact detection looks only at the entry's own drawer; with it,
+inherited values count too.  The default of nil mirrors the
+historical behaviour and avoids accidentally treating any sub-heading
+of a contact entry as a separate contact (H-ORG-18)."
+  :type 'boolean
+  :group 'ecard-org)
+
 ;;; Internal Helper Functions
 
 (defun ecard-org--vcard-property-truthy-p ()
@@ -164,7 +188,7 @@ the empty string) registered as truthy under the previous
 implementation.  This helper interprets the value the same way most
 configuration languages do, so that explicitly disabling the marker
 keeps the entry out of the contact set."
-  (when-let ((v (org-entry-get nil "VCARD")))
+  (when-let ((v (org-entry-get nil "VCARD" ecard-org-inherit-properties)))
     (let ((trimmed (string-trim v)))
       (and (not (string-empty-p trimmed))
            (not (member (downcase trimmed)
@@ -177,7 +201,8 @@ on `ecard-org-require-ecard-property'.
 
 The VCARD property is interpreted truthy/falsy: a literal `:VCARD:
 nil', `:VCARD: false', `:VCARD: 0', or an empty value disables the
-marker (H-ORG-5)."
+marker (H-ORG-5).  Property inheritance is governed by
+`ecard-org-inherit-properties' (H-ORG-18)."
   (if ecard-org-require-ecard-property
       (ecard-org--vcard-property-truthy-p)
     (or (ecard-org--vcard-property-truthy-p)
@@ -271,10 +296,95 @@ mapping matches."
                           best-score score))))
     best))
 
+(defun ecard-org--date-slot-p (ecard-slot)
+  "Return non-nil when ECARD-SLOT is a date-typed property (BDAY, etc.)."
+  (memq ecard-slot '(bday anniversary deathdate)))
+
+(defun ecard-org--rev-slot-p (ecard-slot)
+  "Return non-nil when ECARD-SLOT is REV (full timestamp)."
+  (eq ecard-slot 'rev))
+
+(defun ecard-org--date-org-to-vcard (value)
+  "Convert an Org date string VALUE to a vCard date-and-or-time form.
+Accepts loose Org variants (`<1990-05-15 Wed>', `[1990-05-15]',
+`1990-05-15') and the already-RFC forms (`19900515', `--0515').
+Returns the canonical YYYYMMDD on success or VALUE verbatim if the
+input cannot be understood (H-ORG-9)."
+  (when value
+    (let ((s (string-trim value)))
+      (cond
+       ((string-match-p "\\`[0-9]\\{8\\}\\'" s) s)
+       ((string-match-p "\\`--[0-9]\\{4\\}\\'" s) s)
+       ((string-match-p "\\`[0-9]\\{4\\}-[0-9]\\{2\\}\\'" s) s)
+       (t
+        (condition-case nil
+            (format-time-string "%Y%m%d" (org-time-string-to-time s))
+          (error s)))))))
+
+(defun ecard-org--date-vcard-to-org (value)
+  "Convert a vCard date VALUE to an Org-friendly ISO string.
+Recognises YYYYMMDD, YYYY-MM-DD, and the RFC partial form --MMDD;
+falls back to VALUE verbatim for anything else (H-ORG-9)."
+  (when value
+    (let ((s (string-trim value)))
+      (cond
+       ((string-match "\\`\\([0-9]\\{4\\}\\)\\([0-9]\\{2\\}\\)\\([0-9]\\{2\\}\\)\\'" s)
+        (format "%s-%s-%s"
+                (match-string 1 s)
+                (match-string 2 s)
+                (match-string 3 s)))
+       ((string-match-p "\\`[0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}\\'" s) s)
+       ((string-match-p "\\`--[0-9]\\{4\\}\\'" s) s)
+       (t s)))))
+
+(defun ecard-org--rev-org-to-vcard (value)
+  "Convert an Org timestamp VALUE to RFC 6350 timestamp form.
+Returns YYYYMMDDTHHMMSSZ on success, VALUE verbatim otherwise."
+  (when value
+    (let ((s (string-trim value)))
+      (cond
+       ((string-match-p
+         "\\`[0-9]\\{8\\}T[0-9]\\{6\\}\\(?:Z\\|[-+][0-9]\\{4\\}\\)\\'"
+         s)
+        s)
+       (t
+        (condition-case nil
+            (format-time-string "%Y%m%dT%H%M%SZ"
+                                (org-time-string-to-time s) t)
+          (error s)))))))
+
+(defun ecard-org--location-org-to-vcard (value)
+  "Convert an Org `:LOCATION:' value to a vCard GEO value.
+RFC 6350 §6.5.2 requires GEO to be a `geo:lat,lon' URI.  Free text
+location strings are not valid GEO; we return nil so the caller can
+route them elsewhere.  Bare `lat,lon' is upgraded to `geo:lat,lon'
+for convenience (H-ORG-10)."
+  (when (stringp value)
+    (let ((s (string-trim value)))
+      (cond
+       ((string-empty-p s) nil)
+       ((string-prefix-p "geo:" s t) s)
+       ((string-match-p "\\`-?[0-9]+\\(?:\\.[0-9]+\\)?,-?[0-9]+\\(?:\\.[0-9]+\\)?\\(?:,-?[0-9]+\\(?:\\.[0-9]+\\)?\\)?\\'"
+                        s)
+        (concat "geo:" s))
+       (t nil)))))
+
+(defun ecard-org--pad-components (components target)
+  "Return COMPONENTS padded with empty strings to length TARGET.
+COMPONENTS longer than TARGET are returned unchanged so user data
+is never silently dropped (H-ORG-15)."
+  (if (>= (length components) target)
+      components
+    (append components
+            (make-list (- target (length components)) ""))))
+
 (defun ecard-org--format-ecard-value (value ecard-slot)
-  "Format VALUE for vCard property VCARD-SLOT.
+  "Format VALUE for vCard property VCARD-SLOT for Org consumption.
 Handles structured properties (lists) and text-list properties.
-For UID properties, strips the `urn:uuid:' prefix if present."
+For UID, strips the `urn:uuid:' prefix.  For BDAY/ANNIVERSARY/
+DEATHDATE, presents the value in the friendlier YYYY-MM-DD form
+(H-ORG-9).  For N/ADR, pads to the canonical component count so
+trailing empty fields survive a round-trip (H-ORG-15)."
   (cond
    ;; UID - strip urn:uuid: prefix for Org ID property
    ((eq ecard-slot 'uid)
@@ -282,10 +392,20 @@ For UID properties, strips the `urn:uuid:' prefix if present."
       (if (string-prefix-p "urn:uuid:" str)
           (substring str 9)  ; Remove "urn:uuid:" prefix
         str)))
-   ;; List values - structured properties use semicolon
+   ;; Date-typed properties: show in friendly ISO form for Org.
+   ((and (stringp value) (ecard-org--date-slot-p ecard-slot))
+    (or (ecard-org--date-vcard-to-org value) value))
+   ;; List values - structured properties use semicolon.  Pad N/ADR
+   ;; to their RFC component count so trailing empty fields survive.
    ((and (listp value)
          (member ecard-slot '(org adr n)))
-    (mapconcat #'identity value ";"))
+    (let* ((target (cond ((eq ecard-slot 'n) 5)
+                         ((eq ecard-slot 'adr) 7)
+                         (t (length value))))
+           (padded (ecard-org--pad-components value target)))
+      (mapconcat (lambda (component)
+                   (if (stringp component) component (format "%s" component)))
+                 padded ";")))
    ;; List values - text-list properties use comma
    ((and (listp value)
          (member ecard-slot '(categories nickname)))
@@ -295,21 +415,41 @@ For UID properties, strips the `urn:uuid:' prefix if present."
 
 (defun ecard-org--parse-org-value (value ecard-slot)
   "Parse Org property VALUE for VCARD-SLOT.
-Converts strings to appropriate format (list for structured properties).
-For UID properties, adds `urn:uuid:' prefix if not already present."
+Slot-aware conversions:
+
+  * UID gets the `urn:uuid:' prefix when missing.
+  * BDAY/ANNIVERSARY/DEATHDATE accept Org or RFC date forms; output
+    is canonical RFC 6350 §4.3.1 YYYYMMDD (H-ORG-9).
+  * REV is normalised to the RFC timestamp form.
+  * GEO accepts `geo:' URIs verbatim or bare `lat,lon'; free text
+    is rejected (returns nil) so the caller can drop the value
+    rather than emit a malformed GEO line (H-ORG-10).
+  * N is split on `;' without OMIT-NULLS so empty trailing
+    components survive, then padded to 5 fields (H-ORG-15).
+  * ADR is split on `;' without OMIT-NULLS so the 7-component
+    layout (PO box, ext, street, locality, region, postcode,
+    country) is preserved on round-trip even if some fields are
+    empty (H-ORG-15).
+  * ORG is split on `;'.  Text-list (CATEGORIES, NICKNAME) split on `,'."
   (cond
-   ;; UID - add urn:uuid: prefix if not present
    ((eq ecard-slot 'uid)
     (if (string-prefix-p "urn:uuid:" value)
         value
       (concat "urn:uuid:" value)))
-   ;; Structured properties (semicolon-separated)
-   ((member ecard-slot '(org adr n))
+   ((ecard-org--date-slot-p ecard-slot)
+    (ecard-org--date-org-to-vcard value))
+   ((ecard-org--rev-slot-p ecard-slot)
+    (ecard-org--rev-org-to-vcard value))
+   ((eq ecard-slot 'geo)
+    (ecard-org--location-org-to-vcard value))
+   ((eq ecard-slot 'n)
+    (ecard-org--pad-components (split-string value ";") 5))
+   ((eq ecard-slot 'adr)
+    (ecard-org--pad-components (split-string value ";") 7))
+   ((eq ecard-slot 'org)
     (split-string value ";" t))
-   ;; Text-list properties (comma-separated)
    ((member ecard-slot '(categories nickname))
     (split-string value "," t "[ \t]+"))
-   ;; Simple string
    (t value)))
 
 (defun ecard-org--get-reverse-mappings ()
@@ -386,15 +526,31 @@ Returns a ecard object with FN, EMAIL, TEL, and ORG properties."
   (save-excursion
     (org-back-to-heading t)
     (when (ecard-org--is-contact-p)
+      ;; H-ORG-8: stamp a stable ID on this heading before reading
+      ;; properties so that the resulting vCard has a UID and round
+      ;; trips back to the same Org node instead of duplicating.
+      ;; `org-id-get-create' is a no-op when an ID already exists,
+      ;; declines to operate in non-file buffers, and any unexpected
+      ;; failure is silenced rather than abort the export.
+      (when (and ecard-org-auto-generate-uid
+                 buffer-file-name
+                 (require 'org-id nil t))
+        (ignore-errors (org-id-get-create)))
       (let* ((properties (org-entry-properties))
              (heading (org-get-heading t t t t))
              (vc (ecard-create :fn heading)))
 
         ;; Handle N (structured name) if present
         (when-let ((n-value (cdr (assoc "N" properties))))
-          (ecard-set-property vc 'n (split-string n-value ";" t)))
+          (ecard-set-property vc 'n
+                              (ecard-org--pad-components
+                               (split-string n-value ";") 5)))
 
-        ;; Map all properties according to mappings
+        ;; Map all properties according to mappings.  A nil parsed
+        ;; value signals that the input was rejected (e.g. free-text
+        ;; :LOCATION: that cannot be coerced into a valid GEO URI);
+        ;; skip such values so the resulting vCard never carries
+        ;; malformed data.
         (dolist (mapping ecard-org-property-mappings)
           (let* ((org-prop (nth 0 mapping))
                  (ecard-slot (nth 1 mapping))
@@ -402,20 +558,39 @@ Returns a ecard object with FN, EMAIL, TEL, and ORG properties."
                  (org-value (cdr (assoc org-prop properties))))
             (when org-value
               (let ((parsed-value (ecard-org--parse-org-value org-value ecard-slot)))
-                (ecard-add-property vc ecard-slot parsed-value params)))))
+                (when parsed-value
+                  (ecard-add-property vc ecard-slot parsed-value params))))))
 
-        ;; Optionally export unknown properties as X-ORG-*
+        ;; H-ORG-11: optionally export unknown properties as
+        ;; X-ORG-NAME on the resulting vCard.  The previous
+        ;; implementation funnelled them through `ecard-add-property',
+        ;; which signals `invalid-slot-name' for any X-* symbol since
+        ;; cl-defstruct lacks those slots.  Write directly to the
+        ;; `:extended' alist where these properties actually live.
+        ;; Already-X-prefixed names are preserved as-is to avoid
+        ;; X-ORG-X-FOO double wrapping.
         (when ecard-org-export-unknown-properties
-          (let ((mapped-props (mapcar #'car ecard-org-property-mappings)))
+          (let ((mapped-props (mapcar #'car ecard-org-property-mappings))
+                (extended (ecard-extended vc)))
             (dolist (prop properties)
               (let ((prop-name (car prop))
                     (prop-value (cdr prop)))
                 (unless (or (member prop-name mapped-props)
-                            (member prop-name '("CATEGORY" "ITEM" "VCARD" "N")))
-                  (ecard-add-property vc
-                                      (intern (concat "x-org-" (downcase prop-name)))
-                                      prop-value
-                                      nil))))))
+                            (member prop-name
+                                    '("CATEGORY" "ITEM" "VCARD" "N" "ID")))
+                  (let* ((x-name (if (string-prefix-p "X-" prop-name)
+                                     prop-name
+                                   (concat "X-ORG-" prop-name)))
+                         (x-prop (ecard-property
+                                  :name x-name :value prop-value))
+                         (existing (assoc x-name extended)))
+                    (if existing
+                        (setcdr existing (append (cdr existing)
+                                                 (list x-prop)))
+                      (setq extended
+                            (append extended
+                                    (list (cons x-name (list x-prop))))))))))
+            (setf (ecard-extended vc) extended)))
 
         vc))))
 
@@ -509,7 +684,12 @@ Example:
 
     ;; Handle N (structured name) if present and different from FN
     (when-let ((n (ecard-get-property-value vc 'n)))
-      (push (cons "N" (mapconcat #'identity n ";")) properties))
+      (push (cons "N" (mapconcat (lambda (component)
+                                   (if (stringp component) component
+                                     (format "%s" component)))
+                                 (ecard-org--pad-components n 5)
+                                 ";"))
+            properties))
 
     ;; Build reverse mapping for efficiency.  Track how many times we
     ;; have already emitted each Org property name so collisions
@@ -519,11 +699,14 @@ Example:
     (let ((reverse-mappings (ecard-org--get-reverse-mappings))
           (used-counts (make-hash-table :test 'equal)))
 
-      ;; Process each vCard slot
+      ;; Process each vCard slot.  H-ORG-13: dropped the
+      ;; `ignore-errors' wrapper that used to swallow legitimate
+      ;; programming mistakes; the cl-defstruct-based accessor
+      ;; returns nil for unknown slots and never raises.
       (dolist (slot-mappings reverse-mappings)
         (let* ((ecard-slot (car slot-mappings))
                (_org-mappings (cdr slot-mappings))
-               (ecard-props (ignore-errors (ecard--slot-value vc ecard-slot))))
+               (ecard-props (ecard--slot-value vc ecard-slot)))
 
           ;; Process each property value for this slot
           (dolist (prop ecard-props)
@@ -541,7 +724,27 @@ Example:
                   (let* ((prop-name (upcase (symbol-name ecard-slot)))
                          (formatted-value (ecard-org--format-ecard-value value ecard-slot))
                          (final-prop (ecard-org--unique-prop-name prop-name used-counts)))
-                    (push (cons final-prop formatted-value) properties)))))))))
+                    (push (cons final-prop formatted-value) properties))))))))
+
+      ;; H-ORG-12: also iterate `:extended' so X-* properties present
+      ;; on the imported vCard survive into Org.  Without this, the
+      ;; only path from a vCard to Org dropped every X-NAME entirely.
+      (when ecard-org-import-unmapped-properties
+        (dolist (entry (ecard-extended vc))
+          (let ((name (car entry))
+                (props (cdr entry)))
+            (dolist (prop props)
+              (let* ((value (ecard-property-value prop))
+                     (str-value (cond
+                                 ((stringp value) value)
+                                 ((listp value) (mapconcat
+                                                 (lambda (v)
+                                                   (if (stringp v) v (format "%s" v)))
+                                                 value ","))
+                                 (t (format "%s" value))))
+                     (final-prop (ecard-org--unique-prop-name (upcase name)
+                                                              used-counts)))
+                (push (cons final-prop str-value) properties)))))))
 
     ;; Format as Org entry.  Sanitize the heading so wild FN values
     ;; (containing newlines or leading asterisks) cannot break the
@@ -569,7 +772,7 @@ Example:
 Prompts for filename if called interactively.
 
 Only exports entries marked as contacts (see `ecard-org--is-contact-p').
-The file is created or overwritten with vCard 3.0 format data.
+The file is created or overwritten with vCard 4.0 format data.
 
 Returns the number of contacts exported, or nil if none found."
   (interactive "FExport contacts to vCard file: ")
@@ -652,7 +855,9 @@ after the last inserted entry."
 (defun ecard-org-import-file (file &optional level)
   "Import vCards from FILE into current buffer at point.
 LEVEL specifies heading level for imported entries (default 1).
-Prompts for filename if called interactively.
+Plain `C-u' (without a numeric argument) is interpreted as level 1
+so users do not have to type a number (H-ORG-17).  Prompts for
+filename if called interactively.
 
 Inserts Org entries for all vCards found in FILE *at point*, leaving
 point immediately after the last inserted entry.  If point is not at
@@ -666,11 +871,13 @@ Returns the number of contacts imported, or nil if none found."
   (interactive "fImport vCard file: \nP")
   (unless (derived-mode-p 'org-mode)
     (user-error "Current buffer is not in `org-mode'"))
-  (let* ((level (if (numberp level) level 1))
+  (let* ((level (cond ((numberp level) level)
+                      ((null level) 1)
+                      (t (max 1 (prefix-numeric-value level)))))
          (vcards-raw (ecard-compat-parse-file file))
          ;; Compat may hand back a single ecard struct for single-card
          ;; files; normalize to a list so `length' and `dolist' do the
-         ;; right thing.
+         ;; right thing (H-ORG-14).
          (vcards (if (or (null vcards-raw) (listp vcards-raw))
                      vcards-raw
                    (list vcards-raw)))
@@ -722,6 +929,7 @@ Returns the number of contacts imported, or nil if none found."
 (defun ecard-org-import-region (start end &optional level)
   "Import vCards from region between START and END.
 LEVEL specifies heading level for imported entries (default 1).
+Plain `C-u' is interpreted as level 1 (H-ORG-17).
 
 Parses vCard data from the region and inserts Org entries *at the
 post-region point*, leaving point immediately after the last inserted
@@ -732,7 +940,9 @@ Returns the number of contacts imported, or nil if none found."
   (interactive "r\nP")
   (unless (derived-mode-p 'org-mode)
     (user-error "Current buffer is not in `org-mode'"))
-  (let* ((level (if (numberp level) level 1))
+  (let* ((level (cond ((numberp level) level)
+                      ((null level) 1)
+                      (t (max 1 (prefix-numeric-value level)))))
          (ecard-text (buffer-substring-no-properties start end))
          (vcards-raw (with-temp-buffer
                        (insert ecard-text)
