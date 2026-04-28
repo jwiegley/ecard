@@ -484,9 +484,14 @@ Returns a new ecard object with properties extracted from org entry."
       (when (and org-id (not (string-empty-p org-id)))
         (ecard-set-property vc 'uid org-id))
 
-      ;; Set REV to current timestamp
-      (ecard-set-property vc 'rev (format-time-string "%Y%m%dT%H%M%SZ" nil t))
-
+      ;; H-SYNC-2: do NOT stamp a REV here.  REV must reflect the last
+      ;; time the vCard's *payload* changed, not the last time we ran
+      ;; the converter.  Stamping REV unconditionally meant every sync
+      ;; pass looked like a fresh edit to other CardDAV clients, which
+      ;; broke their conflict detection (their merge code thinks our
+      ;; trivially-converted-but-unchanged vCard is the latest writer).
+      ;; The bump happens in `ecard-sync--stamp-rev-if-changed' once we
+      ;; can compare the merged result against the server's cached vCard.
       vc)))
 
 ;;; Ecard-to-org update
@@ -647,58 +652,178 @@ SYNCED-STRING is the Org SYNCED property value (or nil).
 REV-STRING is the server vCard REV value (or nil).
 
 Returns the effective value for `ecard-sync-prefer-local':
-- No SYNCED or no REV: use `ecard-sync-prefer-local' as configured.
-- REV newer than SYNCED: return nil (prefer server — it changed).
+- No REV at all: defer to `ecard-sync-prefer-local' (the server didn't
+  give us a clock to compare against, so we cannot do better than the
+  user's configured policy).
+- REV present but no SYNCED (the FIRST CONTACT case, H-SYNC-3): return
+  nil (prefer server).  The original implementation fell back to the
+  configured `ecard-sync-prefer-local', whose default of t silently
+  destroyed server data on the very first sync of a stub headline
+  whose only attribute was the contact's name -- exactly the case
+  where the server is authoritative and the local entry is just a
+  placeholder.  Users with rich Google/Fastmail data and a small org
+  outline lost their entire address book the first time they ran
+  `M-x ecard-sync-entry'.
+- REV newer than SYNCED: return nil (prefer server — it changed since
+  we last synced).
 - REV older than or equal to SYNCED: return t (prefer local — server
   unchanged since last sync, so local edits take priority)."
   (let ((synced-time (ecard-sync--parse-org-timestamp synced-string))
         (rev-time (ecard-sync--parse-rev-timestamp rev-string)))
     (cond
-     ((or (null synced-time) (null rev-time))
+     ;; No server REV at all: caller's configured policy.
+     ((null rev-time)
       ecard-sync-prefer-local)
-     ;; REV newer than SYNCED: server changed since last sync
+     ;; REV present but SYNCED missing: first contact -> server wins.
+     ((null synced-time)
+      nil)
+     ;; REV newer than SYNCED: server changed since last sync.
      ((time-less-p synced-time rev-time)
       nil)
-     ;; REV older than or equal to SYNCED: server unchanged
+     ;; REV older than or equal to SYNCED: server unchanged.
      (t t))))
+
+(defun ecard-sync--ecards-equivalent-p (a b)
+  "Return non-nil when ecards A and B carry the same payload.
+Compares every mapped property and the extended-property alist
+ignoring the REV timestamp.  Property values are normalized via
+`ecard-sync--empty-value-p' so that nil, the empty string, and a
+list of all-blank components all compare equal -- without that, an
+EMAIL slot holding (\"\") and a slot holding nil would tell us the
+merge produced a change when no real change took place.
+
+Used by H-SYNC-2 to decide whether to stamp a fresh REV on the
+merged vCard.  The original code re-stamped on every sync and so
+made REV useless as a conflict-detection signal: every other client
+saw an apparently-fresh write from us and mis-classified itself as
+the older writer in its own merge logic."
+  (and (ecard-p a) (ecard-p b)
+       (cl-every
+        (lambda (slot)
+          (let ((va (ecard--slot-value a slot))
+                (vb (ecard--slot-value b slot)))
+            (cond
+             ((and (ecard-sync--slot-empty-p va)
+                   (ecard-sync--slot-empty-p vb))
+              t)
+             (t
+              (equal (ecard-sync--slot-value-canonical va)
+                     (ecard-sync--slot-value-canonical vb))))))
+        '(fn n email tel adr org note bday geo categories uid))
+       (equal (ecard-sync--extended-canonical (ecard-extended a))
+              (ecard-sync--extended-canonical (ecard-extended b)))))
+
+(defun ecard-sync--slot-value-canonical (props)
+  "Return canonical form of a slot's PROPS list for `equal' comparison.
+PROPS is a list of `ecard-property' objects.  We extract just the
+value of each (parameters and group are intentionally not part of
+the equivalence check, since a server may add a TYPE=internet that
+the local representation lacks without that constituting a real
+content change), and sort string lists so that order does not
+matter."
+  (let ((values (mapcar #'ecard-property-value props)))
+    (if (cl-every #'stringp values)
+        (sort (copy-sequence values) #'string<)
+      values)))
+
+(defun ecard-sync--extended-canonical (extended)
+  "Return canonical form of EXTENDED alist for `equal' comparison.
+Sorts the alist by key so that the order in which X-FOO and X-BAR
+appear does not affect equivalence."
+  (when extended
+    (sort (mapcar (lambda (entry)
+                    (cons (car entry)
+                          (mapcar #'ecard-property-value (cdr entry))))
+                  extended)
+          (lambda (a b)
+            (string< (format "%s" (car a)) (format "%s" (car b)))))))
 
 (defun ecard-sync--merge-ecards (local-vc server-vc)
   "Merge LOCAL-VC and SERVER-VC.
 Returns new ecard object with merged properties.
 
 When `ecard-sync-prefer-local' is non-nil, local is authoritative:
-local values are always used for mapped properties.  Server values
-are used only for unmapped data (extended properties).
+its non-empty values win on every mapped slot, and only when the
+local side is empty do we fall through to the server's value (this
+is the H-SYNC-4 fix: the original code threw the server value away
+unconditionally, so an EMAIL on the server with a blank :EMAIL
+property in org silently lost the server email on the first sync).
 
-When nil, the server is authoritative with the same logic reversed."
+When `ecard-sync-prefer-local' is nil, the same logic runs with the
+sides reversed: the server is authoritative but a server-blank slot
+falls through to the local value rather than being deleted.
+
+Extended properties (X-* slots) follow the same fall-through rule:
+if the preferred side has none, the other side's are used.
+
+The merged vCard's REV is left as the SERVER's REV here.  The caller
+(`ecard-sync--do-entry') compares the merged vCard against the server's
+cached form and stamps a fresh REV only when the merge actually changed
+something — see H-SYNC-2.  This keeps REV meaningful as a content
+fingerprint rather than a sync-event timestamp."
   (let ((merged (ecard)))
 
     ;; Set VERSION:4.0
     (setf (ecard-version merged)
           (list (ecard-property :name "VERSION" :value "4.0")))
 
-    ;; For mapped properties, the preferred side is authoritative.
-    ;; This ensures that local deletions propagate to the server
-    ;; (and vice versa when prefer-server is set).
+    ;; H-SYNC-4: the preferred side wins when non-empty; otherwise we
+    ;; fall through to the other side instead of dropping the value.
+    ;; The semantics intentionally diverge from the prior "preferred
+    ;; side is authoritative including its emptiness" rule, because
+    ;; that rule destroyed user data whenever the local headline had
+    ;; not yet had its EMAIL/TEL/etc. filled in.
     (dolist (slot '(fn n email tel adr org note bday geo categories uid))
       (let* ((local-val (ecard--slot-value local-vc slot))
              (server-val (ecard--slot-value server-vc slot))
-             ;; Normalize empty values to nil
-             (local-normalized (if (ecard-sync--slot-empty-p local-val) nil local-val))
-             (server-normalized (if (ecard-sync--slot-empty-p server-val) nil server-val))
-             (value (if ecard-sync-prefer-local local-normalized server-normalized)))
+             (local-normalized
+              (if (ecard-sync--slot-empty-p local-val) nil local-val))
+             (server-normalized
+              (if (ecard-sync--slot-empty-p server-val) nil server-val))
+             (value (if ecard-sync-prefer-local
+                        (or local-normalized server-normalized)
+                      (or server-normalized local-normalized))))
         (when value
           (ecard--set-slot-value merged slot value))))
 
-    ;; Always use server's extended properties if present, otherwise local
-    (let ((server-ext (ecard-extended server-vc))
-          (local-ext (ecard-extended local-vc)))
-      (setf (ecard-extended merged) (or server-ext local-ext)))
+    ;; Extended (X-*) properties: same fall-through rule.
+    (let ((local-ext (ecard-extended local-vc))
+          (server-ext (ecard-extended server-vc)))
+      (setf (ecard-extended merged)
+            (if ecard-sync-prefer-local
+                (or local-ext server-ext)
+              (or server-ext local-ext))))
 
-    ;; Set new REV timestamp
-    (ecard-set-property merged 'rev (format-time-string "%Y%m%dT%H%M%SZ" nil t))
+    ;; Carry the server's REV through unchanged.  The caller decides
+    ;; whether to bump it based on whether the merge actually changed
+    ;; the payload (H-SYNC-2).  Falling back to the local REV when the
+    ;; server has none keeps a brand-new local-only vCard from losing
+    ;; its REV slot entirely.
+    (let ((rev-source-prop
+           (or (car (ecard--slot-value server-vc 'rev))
+               (car (ecard--slot-value local-vc 'rev)))))
+      (when rev-source-prop
+        (ecard-set-property merged 'rev
+                            (ecard-property-value rev-source-prop))))
 
     merged))
+
+(defun ecard-sync--stamp-rev-if-changed (merged-vc server-vc)
+  "Set REV on MERGED-VC only when its payload differs from SERVER-VC.
+Returns MERGED-VC.
+
+H-SYNC-2: stamping a fresh REV on every sync turned the timestamp
+into noise.  Other CardDAV clients use REV as the deciding signal in
+their own merge logic; if our writes always look fresher than
+theirs, ours always win even when we contributed no real change.
+
+The comparison ignores REV (obviously) and treats nil / empty-string
+/ all-blank-list values as equivalent.  See
+`ecard-sync--ecards-equivalent-p'."
+  (unless (ecard-sync--ecards-equivalent-p merged-vc server-vc)
+    (ecard-set-property merged-vc 'rev
+                        (format-time-string "%Y%m%dT%H%M%SZ" nil t)))
+  merged-vc)
 
 (defun ecard-sync--replace-cached-resource (old-resource new-resource)
   "Replace OLD-RESOURCE in `ecard-sync--resource-cache' with NEW-RESOURCE.
@@ -801,7 +926,7 @@ already been installed by the caller (via `ecard-sync--with-url-fix')."
               (setq update-org-id t)
               (setq action "created new vCard with generated UID"))))))
 
-      ;; Determine merge direction from timestamps
+      ;; Determine merge direction from timestamps.
       (let* ((server-rev (when server-vc
                            (ecard-get-property-value server-vc 'rev)))
              (ecard-sync-prefer-local
@@ -809,6 +934,17 @@ already been installed by the caller (via `ecard-sync--with-url-fix')."
              (final-vc (if server-vc
                            (ecard-sync--merge-ecards local-vc server-vc)
                          local-vc)))
+
+        ;; H-SYNC-2: stamp a fresh REV only when the merged vCard
+        ;; differs from the server's cached vCard.  If we are creating
+        ;; a brand-new contact (no `server-vc'), there is nothing to
+        ;; compare against and a REV is still required by RFC 6350.
+        (if server-vc
+            (ecard-sync--stamp-rev-if-changed final-vc server-vc)
+          (unless (ecard-get-property-value final-vc 'rev)
+            (ecard-set-property
+             final-vc 'rev
+             (format-time-string "%Y%m%dT%H%M%SZ" nil t))))
 
         ;; Ensure UID is set
         (ecard-set-property final-vc 'uid uid)

@@ -203,8 +203,13 @@
 
 (ert-deftest ecard-sync-test-merge-prefer-local ()
   "Test merging with local preference.
-Local is authoritative: local values win, and server-only
-values are discarded (local deletions propagate)."
+H-SYNC-4: when both sides have a value, the preferred side wins;
+when the preferred side is empty, the merge falls through to the
+other side rather than dropping the value entirely.  This is a
+deliberate semantics change from the old \"preferred-side-is-
+authoritative-including-its-emptiness\" rule that destroyed user
+data whenever the local headline had not yet had its EMAIL/TEL/etc
+filled in."
   (let ((ecard-sync-prefer-local t)
         (local-vc (ecard-create
                    :fn "John Doe"
@@ -217,12 +222,47 @@ values are discarded (local deletions propagate)."
                     :note "Server note")))
 
     (let ((merged (ecard-sync--merge-ecards local-vc server-vc)))
-      ;; Should prefer local email and tel
+      ;; Both sides populated -> local wins.
       (should (equal (ecard-get-property-value merged 'email) "local@example.com"))
       (should (equal (ecard-get-property-value merged 'tel) "+1-555-1111"))
 
-      ;; Server-only note should be discarded (local is authoritative)
-      (should (null (ecard-get-property-value merged 'note))))))
+      ;; Local empty (no NOTE) but server populated -> H-SYNC-4 fall
+      ;; through; the server value is preserved instead of dropped.
+      (should (equal (ecard-get-property-value merged 'note) "Server note")))))
+
+(ert-deftest ecard-sync-test-merge-prefer-local-fallthrough-empty-string ()
+  "H-SYNC-4: an empty local string must NOT shadow a populated
+server value.  The earlier semantics treated `(\"\")` as
+authoritative emptiness, so a stub local headline would erase the
+server contact's email on first sync."
+  (let ((ecard-sync-prefer-local t)
+        (local-vc (ecard-create
+                   :fn "John Doe"
+                   :email ""))
+        (server-vc (ecard-create
+                    :fn "John Doe"
+                    :email "server@example.com")))
+    (let ((merged (ecard-sync--merge-ecards local-vc server-vc)))
+      (should (equal (ecard-get-property-value merged 'email)
+                     "server@example.com")))))
+
+(ert-deftest ecard-sync-test-merge-prefer-server-fallthrough-empty ()
+  "H-SYNC-4 (counter-direction): a server-empty slot must fall
+through to the local value when `ecard-sync-prefer-local' is nil."
+  (let ((ecard-sync-prefer-local nil)
+        (local-vc (ecard-create
+                   :fn "John Doe"
+                   :tel "+1-555-1111"))
+        (server-vc (ecard-create
+                    :fn "John Doe"
+                    :tel ""
+                    :email "server@example.com")))
+    (let ((merged (ecard-sync--merge-ecards local-vc server-vc)))
+      ;; Server lacks TEL -> fall through to local TEL.
+      (should (equal (ecard-get-property-value merged 'tel) "+1-555-1111"))
+      ;; Server has EMAIL, local does not -> server wins.
+      (should (equal (ecard-get-property-value merged 'email)
+                     "server@example.com")))))
 
 (ert-deftest ecard-sync-test-merge-prefer-server ()
   "Test merging with server preference."
@@ -268,12 +308,21 @@ values are discarded (local deletions propagate)."
 ;;; Merge direction tests
 
 (ert-deftest ecard-sync-test-determine-prefer-local-no-synced ()
-  "Test merge direction when SYNCED is absent.
-Falls back to `ecard-sync-prefer-local'."
+  "H-SYNC-3: when SYNCED is absent but the server has a REV (i.e. a
+real, dated vCard exists for this UID), this is the FIRST CONTACT
+case.  The server is by definition the writer of record and the
+local org headline is just a placeholder.  The merge direction must
+be `prefer-server' regardless of how `ecard-sync-prefer-local' is
+configured, because the old behavior of honoring the user's default
+silently destroyed every populated server contact whenever they
+synced from a stub headline."
   (let ((ecard-sync-prefer-local t))
-    (should (eq (ecard-sync--determine-prefer-local nil "20250128T120000Z") t)))
+    ;; SYNCED nil, REV present -> first contact -> prefer server.
+    (should (eq (ecard-sync--determine-prefer-local nil "20250128T120000Z")
+                nil)))
   (let ((ecard-sync-prefer-local nil))
-    (should (eq (ecard-sync--determine-prefer-local nil "20250128T120000Z") nil))))
+    (should (eq (ecard-sync--determine-prefer-local nil "20250128T120000Z")
+                nil))))
 
 (ert-deftest ecard-sync-test-determine-prefer-local-server-newer ()
   "Test merge direction when server REV is newer than SYNCED.
@@ -304,6 +353,71 @@ Falls back to `ecard-sync-prefer-local'."
     (should (eq (ecard-sync--determine-prefer-local
                  "[2025-01-28 Tue 12:00]" nil)
                 nil))))
+
+;;; H-SYNC-2: REV stamping is content-conditional
+
+(ert-deftest ecard-sync-test-rev-not-bumped-when-merge-noop ()
+  "H-SYNC-2: when the merged vCard has the same payload as the
+server's cached vCard, the REV must NOT be re-stamped.  Otherwise
+every other CardDAV client looking at this contact sees an
+apparently-fresh write from us and concludes we are the latest
+writer in their own conflict logic — even though we changed
+nothing."
+  (let* ((server-vc (ecard-create
+                     :fn "John Doe"
+                     :email "jd@example.com"
+                     :tel "+1-555-1234"
+                     :rev "20250128T120000Z"))
+         ;; Local has identical payload (a no-op round trip).
+         (local-vc (ecard-create
+                    :fn "John Doe"
+                    :email "jd@example.com"
+                    :tel "+1-555-1234"))
+         (ecard-sync-prefer-local t)
+         (merged (ecard-sync--merge-ecards local-vc server-vc)))
+    ;; Without stamping, the merged vCard carries the server's REV.
+    (should (equal (ecard-get-property-value merged 'rev)
+                   "20250128T120000Z"))
+    ;; The conditional stamper must leave it alone because nothing changed.
+    (ecard-sync--stamp-rev-if-changed merged server-vc)
+    (should (equal (ecard-get-property-value merged 'rev)
+                   "20250128T120000Z"))))
+
+(ert-deftest ecard-sync-test-rev-bumped-when-merge-changes-payload ()
+  "H-SYNC-2: when the merge produces a payload that differs from
+the server's cached vCard, REV must be stamped to a fresh
+timestamp.  Otherwise downstream clients have no way to tell our
+write from a stale replay."
+  (let* ((server-vc (ecard-create
+                     :fn "John Doe"
+                     :email "jd@example.com"
+                     :rev "20250128T120000Z"))
+         (local-vc (ecard-create
+                    :fn "John Doe"
+                    :email "jd@example.com"
+                    :tel "+1-555-9999"))
+         (ecard-sync-prefer-local t)
+         (merged (ecard-sync--merge-ecards local-vc server-vc)))
+    (ecard-sync--stamp-rev-if-changed merged server-vc)
+    (let ((stamped (ecard-get-property-value merged 'rev)))
+      (should (stringp stamped))
+      (should-not (equal stamped "20250128T120000Z"))
+      (should (string-match-p "^[0-9]\\{8\\}T[0-9]\\{6\\}Z$" stamped)))))
+
+(ert-deftest ecard-sync-test-ecards-equivalent-ignores-rev ()
+  "H-SYNC-2 helper: payload equivalence must ignore REV, otherwise
+the post-merge stamp would never see a no-op."
+  (let ((a (ecard-create :fn "X" :email "x@example.com"
+                         :rev "20250128T120000Z"))
+        (b (ecard-create :fn "X" :email "x@example.com"
+                         :rev "20990101T000000Z")))
+    (should (ecard-sync--ecards-equivalent-p a b))))
+
+(ert-deftest ecard-sync-test-ecards-equivalent-detects-real-change ()
+  "H-SYNC-2 helper: a genuine payload difference must be reported."
+  (let ((a (ecard-create :fn "X" :email "x@example.com"))
+        (b (ecard-create :fn "X" :email "y@example.com")))
+    (should-not (ecard-sync--ecards-equivalent-p a b))))
 
 ;;; Round-trip test
 
