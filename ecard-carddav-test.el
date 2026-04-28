@@ -836,5 +836,27 @@ clients picking the same path cannot silently clobber each other."
   (should (equal (ecard-carddav--normalize-etag " W/\"abc\" ") "abc"))
   (should (null (ecard-carddav--normalize-etag nil))))
 
+(ert-deftest ecard-carddav-test-c16-rejects-plaintext-http ()
+  "C16: a request to a non-HTTPS URL must be refused unless the user
+explicitly opts in via `ecard-carddav-allow-insecure'.  Otherwise
+Basic Auth credentials would land on the wire in cleartext."
+  (let ((ecard-carddav-allow-insecure nil)
+        (ecard-carddav-mock--active-server nil))
+    (should-error (ecard-carddav--assert-secure-url "http://example.com/")
+                  :type 'ecard-carddav-http-error)))
+
+(ert-deftest ecard-carddav-test-c16-allows-https ()
+  "C16: HTTPS URLs always pass the secure-URL guard."
+  (let ((ecard-carddav-allow-insecure nil)
+        (ecard-carddav-mock--active-server nil))
+    ;; No error expected
+    (ecard-carddav--assert-secure-url "https://example.com/")))
+
+(ert-deftest ecard-carddav-test-c16-allow-insecure-opt-in ()
+  "C16: when explicitly allowed, http:// is permitted (e.g. local dev)."
+  (let ((ecard-carddav-allow-insecure t)
+        (ecard-carddav-mock--active-server nil))
+    (ecard-carddav--assert-secure-url "http://127.0.0.1:8080/")))
+
 (provide 'ecard-carddav-tests)
 ;;; ecard-carddav-tests.el ends here

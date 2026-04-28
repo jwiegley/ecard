@@ -76,6 +76,11 @@
 (require 'ecard-compat)
 (require 'ecard-carddav-auth)
 
+;; Declare dynamic variables we bind via `let' so the byte-compiler
+;; under lexical-binding does not flag them as unused lexicals.
+(defvar gnutls-verify-error)
+(defvar network-security-level)
+
 ;;; Custom group
 
 (defgroup ecard-carddav nil
@@ -101,6 +106,23 @@
 (defcustom ecard-carddav-user-agent "Emacs vCard-CardDAV/1.0"
   "User-Agent string for CardDAV requests."
   :type 'string
+  :group 'ecard-carddav)
+
+(defcustom ecard-carddav-allow-insecure nil
+  "If non-nil, allow CardDAV requests over plaintext `http://'.
+
+By default this package refuses any request to a non-HTTPS URL,
+because Basic Auth credentials would otherwise be sent in cleartext
+where any passive observer could collect them.  Setting this option
+to a non-nil value reverts to the legacy permissive behavior, which
+is appropriate ONLY for testing against a local mock server or a
+trusted intra-machine fixture (e.g. `http://127.0.0.1:8080') and
+NEVER for credentialed traffic over a real network.
+
+The mock test fixture installs an URL-handler that bypasses the
+HTTP transport entirely, so allowing `http' here does not weaken
+production security."
+  :type 'boolean
   :group 'ecard-carddav)
 
 (defcustom ecard-carddav-servers nil
@@ -473,6 +495,25 @@ comparisons.  Returns nil for nil input."
         (setq trimmed (substring trimmed 2)))
       (string-trim trimmed "\"" "\""))))
 
+(defun ecard-carddav--assert-secure-url (url)
+  "Refuse plaintext URLs unless `ecard-carddav-allow-insecure' is set.
+
+The mock test fixture installs an URL-handler that bypasses the real
+HTTP transport, so an `http://' URL routed through it is fine; we
+detect that via the `ecard-carddav-mock--active-server' dynamic
+variable that the mock binds while installed.  All other
+non-`https' URLs signal `ecard-carddav-http-error' before any
+credential is constructed, so a misconfigured server cannot exfil a
+Basic-Auth header in cleartext."
+  (when (and url (not (string-prefix-p "https:" url)))
+    (let ((mock-active (and (boundp 'ecard-carddav-mock--active-server)
+                            ecard-carddav-mock--active-server)))
+      (unless (or ecard-carddav-allow-insecure mock-active)
+        (signal 'ecard-carddav-http-error
+                (list "Refusing plaintext request: \
+set `ecard-carddav-allow-insecure' to override (NOT recommended for credentialed traffic)"
+                      url))))))
+
 (defun ecard-carddav--request (method url auth &optional body content-type headers)
   "Make HTTP request with METHOD to URL using AUTH.
 BODY is optional request body string.
@@ -481,7 +522,14 @@ HEADERS is optional alist of additional headers.
 Returns response buffer.
 
 Uses with-timeout to ensure request doesn't hang indefinitely,
-even if DNS, TCP, or TLS operations block outside url.el's control."
+even if DNS, TCP, or TLS operations block outside url.el's control.
+
+The request is guarded by `ecard-carddav--assert-secure-url' (refuses
+plaintext) and runs with `gnutls-verify-error' bound to t and
+`network-security-level' bound to `high', so a self-signed or
+expired certificate causes a hard failure rather than a silent
+warning even on Emacs builds where the global default is permissive."
+  (ecard-carddav--assert-secure-url url)
   (with-timeout (ecard-carddav-timeout
                  (signal 'ecard-carddav-http-error
                          (list "Request timeout after" ecard-carddav-timeout "seconds" url)))
@@ -499,11 +547,11 @@ even if DNS, TCP, or TLS operations block outside url.el's control."
               (if (multibyte-string-p body)
                   (encode-coding-string body 'utf-8)
                 body)))
-           (url-http-attempt-keepalives nil)  ; Avoid connection reuse issues
+           (url-http-attempt-keepalives nil)
            (url-show-status nil)
-           ;; Prevent url.el from prompting for credentials interactively
-           ;; when we've already provided Authorization header
-           (url-request-noninteractive t))
+           (url-request-noninteractive t)
+           (gnutls-verify-error t)
+           (network-security-level 'high))
       (url-retrieve-synchronously url t nil ecard-carddav-timeout))))
 
 (defun ecard-carddav--request-with-retry (method url auth &optional body content-type headers)

@@ -165,21 +165,90 @@ fetched later with `ecard-display-contacts-refresh-names'."
         (error
          (message "Failed to connect to server: %s" (error-message-string err)))))))
 
+(defun ecard-display--auth-source-host (url)
+  "Return the host portion of URL, suitable for an auth-source `:host'."
+  (and url
+       (or (url-host (url-generic-parse-url url))
+           url)))
+
+(defun ecard-display--auth-source-store (url username password)
+  "Store USERNAME / PASSWORD for URL via `auth-source'.
+Uses `auth-source-search :create t' so the credential lands in
+`~/.authinfo.gpg' (or wherever the user has configured their
+auth-sources), keeping the secret out of `custom-file'.  Returns t on
+success, nil if no auth-source backend accepted the create."
+  (let* ((host (ecard-display--auth-source-host url))
+         (port (or (url-port (url-generic-parse-url url)) "https"))
+         (found (auth-source-search :host host
+                                    :user username
+                                    :port port
+                                    :secret password
+                                    :create t)))
+    (when found
+      (let ((entry (car found)))
+        (when (functionp (plist-get entry :save-function))
+          (funcall (plist-get entry :save-function))))
+      t)))
+
+(defun ecard-display--auth-source-fetch (url username)
+  "Look up the password for URL/USERNAME via `auth-source'.
+Returns the secret string or nil.  The secret is *never* cached or
+returned through `oref'; the caller should request a fresh value
+each request."
+  (let* ((host (ecard-display--auth-source-host url))
+         (port (or (url-port (url-generic-parse-url url)) "https"))
+         (found (auth-source-search :host host
+                                    :user username
+                                    :port port
+                                    :max 1)))
+    (when found
+      (let ((secret (plist-get (car found) :secret)))
+        (cond
+         ((functionp secret) (funcall secret))
+         ((stringp secret) secret))))))
+
+(defun ecard-display--scrub-passwords (configs)
+  "Return CONFIGS with any plaintext `:password' plist entry removed.
+Used immediately before `customize-save-variable' so a credential that
+was historically persisted to `custom-file' is not re-saved."
+  (mapcar (lambda (cfg)
+            (cond
+             ((and (listp cfg) (plist-get cfg :password))
+              (let ((sanitized (copy-sequence cfg)))
+                (cl-remf sanitized :password)
+                sanitized))
+             (t cfg)))
+          configs))
+
 (defun ecard-display-servers-add ()
-  "Add a new CardDAV server."
+  "Add a new CardDAV server.
+
+The password is stored via `auth-source-search :create t' (typically
+~/.authinfo.gpg), NOT in `custom-file'.  The persisted server config
+contains only the URL, username, and display name; saving the
+password into `customize' would put plaintext credentials into the
+user's dotfiles where backups, version-control mirrors, and Time
+Machine snapshots routinely capture them."
   (interactive)
+  (require 'auth-source)
   (let* ((name (read-string "Server name: "))
          (url (read-string "Server URL: "))
          (username (read-string "Username: "))
-         (password (read-passwd "Password: "))
-         (config (list :name name
-                       :url url
-                       :username username
-                       :password password)))
+         (password (read-passwd "Password (stored via auth-source): "))
+         (config (list :name name :url url :username username))
+         (stored (ecard-display--auth-source-store url username password)))
+    (unless stored
+      (message "Warning: auth-source did not accept the credential.  \
+You can add it manually to ~/.authinfo.gpg as:\n\
+  machine %s login %s password ..."
+               (ecard-display--auth-source-host url) username))
     (customize-save-variable 'ecard-carddav-servers
-                             (append ecard-carddav-servers (list config)))
+                             (ecard-display--scrub-passwords
+                              (append ecard-carddav-servers (list config))))
     (ecard-display-servers-refresh)
-    (message "Added server: %s" name)))
+    (message "Added server: %s%s" name
+             (if stored " (credential saved via auth-source)"
+               " (credential NOT saved -- configure auth-source)"))))
 
 (defun ecard-display-servers-delete ()
   "Delete the server at point."
@@ -191,7 +260,8 @@ fetched later with `ecard-display-contacts-refresh-names'."
               (yes-or-no-p (format "Delete server '%s'? "
                                    (plist-get config :name))))
       (customize-save-variable 'ecard-carddav-servers
-                               (cl-remove config ecard-carddav-servers :test #'equal))
+                               (ecard-display--scrub-passwords
+                                (cl-remove config ecard-carddav-servers :test #'equal)))
       (ecard-display-servers-refresh)
       (message "Deleted server"))))
 
@@ -966,19 +1036,28 @@ Returns a plist suitable for use in ecard-display."
    (t (error "Invalid server configuration: must be plist or ecard-carddav-server object"))))
 
 (defun ecard-display--server-config-to-object (config)
-  "Convert server CONFIG (plist or object) to ecard-carddav-server object.
-If CONFIG is already an ecard-carddav-server object, return it.
-If CONFIG is a plist, create a new ecard-carddav-server object."
+  "Convert server CONFIG (plist or object) to an `ecard-carddav-server'.
+
+When CONFIG is a plist, the password may be supplied either inline
+(legacy, discouraged) OR resolved via `auth-source' at construction
+time -- the auth-source path is preferred so that secrets never enter
+`custom-file'.  An inline `:password' is honored if present (one-shot
+overrides), but an in-memory or persisted configuration without one
+will look up the credential by host+user.
+
+A plist without any resolvable credential builds a server object with
+no `auth' slot; the request layer will surface that as an authentication
+failure rather than silently sending an unauthenticated request."
   (cond
-   ;; Already an ecard-carddav-server object
    ((ecard-carddav-server-p config)
     config)
 
-   ;; Plist configuration - create server object
    ((listp config)
     (let* ((url (plist-get config :url))
            (username (plist-get config :username))
-           (password (plist-get config :password))
+           (password (or (plist-get config :password)
+                         (and username
+                              (ecard-display--auth-source-fetch url username))))
            (auth (when (and username password)
                    (ecard-carddav-auth-basic-create
                     :username username
