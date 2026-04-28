@@ -1,0 +1,25 @@
+ecard-compat.el
+  f65bdb2513851dfd 58-63,436-442,447-454,458-471,689-737,750-752,755-756,759-760,826,828-829,831,833-834,836-838,847
+ecard-compat-test.el
+  f65bdb2513851dfd 80-83,86-87,89-90
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.3.5",
+  "base_commit_sha": "d7186b36d0229a4cc829173f40688561c7f5a9ff",
+  "prompts": {
+    "f65bdb2513851dfd": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "0d0ec4ab-1882-46fb-963d-9f430d72a2db",
+        "model": "claude-opus-4-7"
+      },
+      "human_author": "John Wiegley <johnw@newartisans.com>",
+      "messages": [],
+      "total_additions": 109,
+      "total_deletions": 45,
+      "accepted_lines": 1366,
+      "overriden_lines": 0
+    }
+  }
+}
