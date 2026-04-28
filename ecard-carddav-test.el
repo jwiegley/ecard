@@ -858,5 +858,79 @@ Basic Auth credentials would land on the wire in cleartext."
         (ecard-carddav-mock--active-server nil))
     (ecard-carddav--assert-secure-url "http://127.0.0.1:8080/")))
 
+(ert-deftest ecard-carddav-test-h1-multiget-uses-depth-zero ()
+  "H-CARDDAV-1: addressbook-multiget REPORT MUST be sent with `Depth: 0'.
+RFC 6352 §8.7 is explicit: the resource list is enumerated by the
+<href> elements in the body, not by collection traversal, so
+strict servers reject any other Depth.  Verify the actual wire
+header sent by the client."
+  (ecard-carddav-test--setup)
+  (unwind-protect
+      (let* ((auth (ecard-carddav-auth-basic-create
+                    :username "user" :password "pass"))
+             (server (ecard-carddav-server-create
+                      :url "https://test.example.com" :auth auth))
+             (ab (car (ecard-carddav-discover-addressbooks server))))
+        (ecard-carddav-put-ecard
+         ab "/addressbooks/user/contacts/m1.vcf"
+         (ecard-carddav-test--create-test-ecard "Multi One"))
+        (setq ecard-carddav-mock--request-log nil)
+        (ecard-carddav-multiget-resources
+         ab '("/addressbooks/user/contacts/m1.vcf"))
+        (let ((report-entries
+               (seq-filter (lambda (e) (string= (plist-get e :method) "REPORT"))
+                           ecard-carddav-mock--request-log)))
+          (should report-entries)
+          (dolist (e report-entries)
+            (should (equal (plist-get e :depth) "0")))))
+    (ecard-carddav-test--teardown)))
+
+(ert-deftest ecard-carddav-test-h2-sync-collection-uses-depth-zero ()
+  "H-CARDDAV-2: sync-collection REPORT must use HTTP `Depth: 0'.
+The traversal depth lives in <D:sync-level>1</D:sync-level> in the
+body; mismatched HTTP Depth gets rejected by SabreDAV/FastMail."
+  (ecard-carddav-test--setup)
+  (unwind-protect
+      (let* ((auth (ecard-carddav-auth-basic-create
+                    :username "user" :password "pass"))
+             (server (ecard-carddav-server-create
+                      :url "https://test.example.com" :auth auth))
+             (ab (car (ecard-carddav-discover-addressbooks server)))
+             (sync (ecard-carddav-sync-create
+                    :addressbook ab
+                    :cache-dir ecard-carddav-test--temp-dir)))
+        ;; Prime with a non-empty token so incremental path fires.
+        (oset sync last-sync-token
+              "http://mock.example.com/ns/sync/1")
+        (ecard-carddav-put-ecard
+         ab "/addressbooks/user/contacts/sc.vcf"
+         (ecard-carddav-test--create-test-ecard "Sync Coll"))
+        (setq ecard-carddav-mock--request-log nil)
+        (ignore-errors (ecard-carddav-sync-incremental sync))
+        (let ((report-entries
+               (seq-filter (lambda (e) (string= (plist-get e :method) "REPORT"))
+                           ecard-carddav-mock--request-log)))
+          (should report-entries)
+          (dolist (e report-entries)
+            (should (equal (plist-get e :depth) "0")))))
+    (ecard-carddav-test--teardown)))
+
+(ert-deftest ecard-carddav-test-m-carddav-3-empty-sync-token-self-closing ()
+  "M-CARDDAV-3: the initial sync request emits `<sync-token/>'.
+Sending `<sync-token></sync-token>' is rejected as malformed by
+some servers; the self-closing form is the conformant initial
+value per RFC 6578 §3.6."
+  (let ((body (ecard-carddav-sync--make-sync-collection-body nil)))
+    (should (string-match-p "<sync-token/>" body))
+    (should-not (string-match-p "<sync-token></sync-token>" body)))
+  (let ((body (ecard-carddav-sync--make-sync-collection-body "")))
+    (should (string-match-p "<sync-token/>" body))
+    (should-not (string-match-p "<sync-token></sync-token>" body)))
+  (let ((body (ecard-carddav-sync--make-sync-collection-body
+               "http://example/ns/sync/42")))
+    (should (string-match-p
+             "<sync-token>http://example/ns/sync/42</sync-token>"
+             body))))
+
 (provide 'ecard-carddav-tests)
 ;;; ecard-carddav-tests.el ends here

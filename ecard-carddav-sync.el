@@ -48,6 +48,7 @@
 
 (require 'cl-lib)
 (require 'eieio)
+(require 'xml)
 (require 'ecard-compat)
 (require 'ecard)
 (require 'ecard-carddav)
@@ -326,10 +327,14 @@ Returns plist with :added :modified :deleted paths."
          (url (oref addressbook url))
          (sync-token (oref sync last-sync-token))
          (request-body (ecard-carddav-sync--make-sync-collection-body sync-token))
+         ;; RFC 6578 §3.6: the depth of the sync-collection REPORT is
+         ;; conveyed in the request body via <D:sync-level>, not the
+         ;; HTTP Depth header.  The HTTP-level depth MUST be 0; strict
+         ;; servers (SabreDAV, FastMail) reject Depth: 1 outright.
          (buffer (ecard-carddav--request-with-retry
                   "REPORT" url auth request-body
                   "application/xml; charset=utf-8"
-                  '(("Depth" . "1")))))
+                  '(("Depth" . "0")))))
     (unwind-protect
         (let* ((status (ecard-carddav--get-http-status buffer))
                (xml (when (and status (= status 207))
@@ -341,13 +346,20 @@ Returns plist with :added :modified :deleted paths."
       (kill-buffer buffer))))
 
 (defun ecard-carddav-sync--make-sync-collection-body (sync-token)
-  "Create sync-collection REPORT request body with SYNC-TOKEN."
+  "Create sync-collection REPORT request body with SYNC-TOKEN.
+Per RFC 6578 §3.6, the initial sync (no prior token) must be requested
+with an empty `<sync-token/>' self-closing element rather than an
+opening/closing pair around an empty string; some servers (notably
+Apple Calendar Server) reject the latter as malformed XML."
   (with-temp-buffer
     (insert "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
     (insert (format "<sync-collection xmlns=\"%s\" xmlns:C=\"%s\">\n"
                     ecard-carddav-ns-dav
                     ecard-carddav-ns-carddav))
-    (insert (format "  <sync-token>%s</sync-token>\n" (or sync-token "")))
+    (if (and sync-token (not (string-empty-p sync-token)))
+        (insert (format "  <sync-token>%s</sync-token>\n"
+                        (xml-escape-string sync-token)))
+      (insert "  <sync-token/>\n"))
     (insert "  <sync-level>1</sync-level>\n")
     (insert "  <prop>\n")
     (insert "    <getetag/>\n")
@@ -435,10 +447,14 @@ PATHS is list of resource paths to fetch in this batch."
          (auth (oref server auth))
          (url (oref addressbook url))
          (request-body (ecard-carddav-sync--make-multiget-body paths))
+         ;; RFC 6352 §8.7: addressbook-multiget REPORT MUST be sent
+         ;; with Depth: 0.  See `ecard-carddav-multiget-resources' for
+         ;; the same requirement; sync also funnels through this code
+         ;; path on incremental fetch.
          (buffer (ecard-carddav--request-with-retry
                   "REPORT" url auth request-body
                   "application/xml; charset=utf-8"
-                  '(("Depth" . "1")))))
+                  '(("Depth" . "0")))))
     (unwind-protect
         (let* ((status (ecard-carddav--get-http-status buffer))
                (xml (when (and status (= status 207))

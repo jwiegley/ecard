@@ -423,6 +423,11 @@ Returns a ecard object with FN, EMAIL, TEL, and ORG properties."
   "Export all contacts in current buffer to list of ecard objects.
 Only processes entries marked as contacts (see `ecard-org--is-contact-p').
 
+The current buffer's narrowing is widened for the duration of the
+scan so that all contacts are returned even when the user has called
+`narrow-to-subtree' or similar.  Point and the prior restriction are
+restored on return.
+
 Returns a list of ecard objects, one per contact entry.
 Returns nil if no contacts found.
 
@@ -430,11 +435,14 @@ Example:
   (let ((vcards (ecard-org-buffer-to-vcards)))
     (message \"Found %d contacts\" (length vcards)))"
   (let ((vcards '()))
-    (org-map-entries
-     (lambda ()
-       (when-let ((vc (ecard-org-entry-to-ecard)))
-         (push vc vcards)))
-     nil nil)
+    (save-excursion
+      (save-restriction
+        (widen)
+        (org-map-entries
+         (lambda ()
+           (when-let ((vc (ecard-org-entry-to-ecard)))
+             (push vc vcards)))
+         nil nil)))
     (nreverse vcards)))
 
 (defun ecard-org-region-to-vcards ()
@@ -630,33 +638,48 @@ Returns the number of contacts exported, or nil if none found."
 
 ;;; Interactive Import Commands
 
+(defun ecard-org--insert-vcards (vcards level)
+  "Insert VCARDS at point as level-LEVEL Org entries.
+Each vCard's converted entry is inserted at the current value of
+point, separated by a single newline.  Point ends up immediately
+after the last inserted entry."
+  (unless (bolp) (insert "\n"))
+  (dolist (vc vcards)
+    (insert (ecard-org-ecard-to-entry vc level))
+    (insert "\n")))
+
 ;;;###autoload
 (defun ecard-org-import-file (file &optional level)
   "Import vCards from FILE into current buffer at point.
 LEVEL specifies heading level for imported entries (default 1).
 Prompts for filename if called interactively.
 
-Inserts Org entries for all vCards found in FILE.
-Each vCard becomes a separate heading with properties.
+Inserts Org entries for all vCards found in FILE *at point*, leaving
+point immediately after the last inserted entry.  If point is not at
+the beginning of a line, a newline is inserted first to keep the
+heading on its own line.  The current buffer must be in `org-mode'.
 
 If `ecard-org-auto-mark-contacts' is non-nil, imported entries
 are marked with :VCARD: t property.
 
 Returns the number of contacts imported, or nil if none found."
   (interactive "fImport vCard file: \nP")
+  (unless (derived-mode-p 'org-mode)
+    (user-error "Current buffer is not in `org-mode'"))
   (let* ((level (if (numberp level) level 1))
-         (vcards (ecard-compat-parse-file file))
+         (vcards-raw (ecard-compat-parse-file file))
+         ;; Compat may hand back a single ecard struct for single-card
+         ;; files; normalize to a list so `length' and `dolist' do the
+         ;; right thing.
+         (vcards (if (or (null vcards-raw) (listp vcards-raw))
+                     vcards-raw
+                   (list vcards-raw)))
          (count (length vcards)))
     (if (zerop count)
         (progn
           (message "No vCards found in %s" file)
           nil)
-      (save-excursion
-        (goto-char (point-max))
-        (unless (bolp) (insert "\n"))
-        (dolist (vc vcards)
-          (insert (ecard-org-ecard-to-entry vc level))
-          (insert "\n")))
+      (ecard-org--insert-vcards vcards level)
       (message "Imported %d contact%s from %s"
                count (if (= count 1) "" "s") file)
       count)))
@@ -667,27 +690,30 @@ Returns the number of contacts imported, or nil if none found."
 BUFFER defaults to the current buffer.
 LEVEL specifies heading level for imported entries (default 1).
 
-Parses vCard data from BUFFER and inserts Org entries.
+Parses vCard data from BUFFER and inserts Org entries *at point*
+in the destination buffer.  If point is not at the beginning of a
+line, a newline is inserted first to keep the heading on its own
+line.  The destination buffer must be in `org-mode'.
+
 Supports vCard 2.1, 3.0, and 4.0 formats via compatibility layer.
 Returns the number of contacts imported, or nil if none found."
   (interactive)
+  (unless (derived-mode-p 'org-mode)
+    (user-error "Current buffer is not in `org-mode'"))
   (let* ((buffer (or buffer (current-buffer)))
          (level (or level 1))
          (vcards-raw (with-current-buffer buffer
                        (ecard-compat-parse-buffer)))
          ;; Ensure vcards is always a list
-         (vcards (if (listp vcards-raw) vcards-raw (list vcards-raw)))
+         (vcards (if (or (null vcards-raw) (listp vcards-raw))
+                     vcards-raw
+                   (list vcards-raw)))
          (count (length vcards)))
     (if (zerop count)
         (progn
           (message "No vCards found in buffer")
           nil)
-      (save-excursion
-        (goto-char (point-max))
-        (unless (bolp) (insert "\n"))
-        (dolist (vc vcards)
-          (insert (ecard-org-ecard-to-entry vc level))
-          (insert "\n")))
+      (ecard-org--insert-vcards vcards level)
       (message "Imported %d contact%s from buffer"
                count (if (= count 1) "" "s"))
       count)))
@@ -697,10 +723,15 @@ Returns the number of contacts imported, or nil if none found."
   "Import vCards from region between START and END.
 LEVEL specifies heading level for imported entries (default 1).
 
-Parses vCard data from the region and inserts Org entries at point.
+Parses vCard data from the region and inserts Org entries *at the
+post-region point*, leaving point immediately after the last inserted
+entry.  The destination buffer must be in `org-mode'.
+
 Supports vCard 2.1, 3.0, and 4.0 formats via compatibility layer.
 Returns the number of contacts imported, or nil if none found."
   (interactive "r\nP")
+  (unless (derived-mode-p 'org-mode)
+    (user-error "Current buffer is not in `org-mode'"))
   (let* ((level (if (numberp level) level 1))
          (ecard-text (buffer-substring-no-properties start end))
          (vcards-raw (with-temp-buffer
@@ -708,18 +739,19 @@ Returns the number of contacts imported, or nil if none found."
                        (goto-char (point-min))
                        (ecard-compat-parse-buffer)))
          ;; Ensure vcards is always a list
-         (vcards (if (listp vcards-raw) vcards-raw (list vcards-raw)))
+         (vcards (if (or (null vcards-raw) (listp vcards-raw))
+                     vcards-raw
+                   (list vcards-raw)))
          (count (length vcards)))
     (if (zerop count)
         (progn
           (message "No vCards found in region")
           nil)
-      (save-excursion
-        (goto-char (point-max))
-        (unless (bolp) (insert "\n"))
-        (dolist (vc vcards)
-          (insert (ecard-org-ecard-to-entry vc level))
-          (insert "\n")))
+      ;; Move past the region the user selected before inserting, so we
+      ;; do not write into the middle of the source data the caller
+      ;; just highlighted.
+      (goto-char end)
+      (ecard-org--insert-vcards vcards level)
       (message "Imported %d contact%s from region"
                count (if (= count 1) "" "s"))
       count)))
@@ -769,14 +801,18 @@ Displays warnings for any issues found."
 
 (defun ecard-org-count-contacts ()
   "Count number of contacts in current buffer.
-Returns the count and displays it in the message area."
+The buffer is widened for the count so a narrowed view does not
+under-report.  Returns the count and displays it in the message area."
   (interactive)
   (let ((count 0))
-    (org-map-entries
-     (lambda ()
-       (when (ecard-org--is-contact-p)
-         (setq count (1+ count))))
-     nil nil)
+    (save-excursion
+      (save-restriction
+        (widen)
+        (org-map-entries
+         (lambda ()
+           (when (ecard-org--is-contact-p)
+             (setq count (1+ count))))
+         nil nil)))
     (message "Found %d contact%s" count (if (= count 1) "" "s"))
     count))
 

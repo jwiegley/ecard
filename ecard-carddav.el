@@ -1101,10 +1101,14 @@ individual GET requests."
          (auth (ecard-carddav--get-auth server))
          (url (oref addressbook url))
          (body (ecard-carddav--multiget-body resource-paths))
+         ;; RFC 6352 §8.7: addressbook-multiget REPORT MUST be sent with
+         ;; Depth: 0.  Strict servers (Apple, SabreDAV) reject Depth: 1
+         ;; with 400 Bad Request.  Resource enumeration is via the <href>
+         ;; elements in the body, not collection traversal.
          (buffer (ecard-carddav--request-with-retry
                   "REPORT" url auth body
                   "application/xml; charset=utf-8"
-                  '(("Depth" . "1")))))
+                  '(("Depth" . "0")))))
     (unwind-protect
         (let* ((status (ecard-carddav--get-http-status buffer))
                ;; Detect line endings from raw buffer before XML parsing

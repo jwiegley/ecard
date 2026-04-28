@@ -162,6 +162,12 @@
 (defvar ecard-carddav-mock--original-retrieve nil
   "Original `url-retrieve-synchronously' function.")
 
+(defvar ecard-carddav-mock--request-log nil
+  "List of plists describing each request handled by the mock.
+Each entry has :method, :path, :depth, :headers, :body keys.  Tests
+inspect this to assert that the client sent the wire-protocol shape
+required by RFC 6352 / RFC 6578 (e.g. `Depth: 0' on multiget).")
+
 ;;; XML helpers
 
 (defun ecard-carddav-mock--xml-escape (text)
@@ -610,6 +616,12 @@ RFC 6352 §6.3.2 the create-only sentinel)."
          (depth (cdr (assoc "Depth" headers)))
          (if-match (cdr (assoc "If-Match" headers)))
          (if-none-match (cdr (assoc "If-None-Match" headers)))
+         (_ (push (list :method method
+                        :path path
+                        :depth depth
+                        :headers headers
+                        :body body)
+                  ecard-carddav-mock--request-log))
          (response (condition-case err
                        (pcase method
                          ("OPTIONS" (ecard-carddav-mock--handle-options mock path))
@@ -721,8 +733,12 @@ Example:
     etag))
 
 (defun ecard-carddav-mock-install (mock)
-  "Install MOCK server as active mock, intercepting url.el requests."
+  "Install MOCK server as active mock, intercepting url.el requests.
+Resets `ecard-carddav-mock--request-log' so each test starts with a
+clean slate; tests asserting Depth headers or other wire-protocol
+details should consult that variable."
   (setq ecard-carddav-mock--active-server mock)
+  (setq ecard-carddav-mock--request-log nil)
   (unless ecard-carddav-mock--original-retrieve
     (setq ecard-carddav-mock--original-retrieve
           (symbol-function 'url-retrieve-synchronously))

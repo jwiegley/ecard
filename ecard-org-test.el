@@ -647,20 +647,24 @@ Org ID uses plain UUID, vCard UID has urn:uuid: prefix, round-trip preserves bot
                                          (should (string= "Grandchild Entry" (ecard-get-property-value (nth 2 vcards) 'fn))))))
 
 (ert-deftest ecard-org-test-batch-import-single ()
-  "Test importing single vCard."
+  "Test importing a single-vCard file (H-ORG-14).
+`ecard-compat-parse-file' may return either a single ecard struct or
+a list; the import command must coerce the former into a list before
+iterating."
   (let ((temp-file (make-temp-file "ecard-org-test" nil ".vcf")))
     (unwind-protect
         (progn
-          ;; Create vCard file
+          ;; Create vCard file with exactly one entry.
           (with-temp-file temp-file
             (insert (ecard-serialize (ecard-create :fn "Import Test"
                                                    :email "import@example.com"))))
-          ;; NOTE: Bug in ecard-org-import-file - it uses ecard-parse-file which returns
-          ;; a single object for single vCard, but import-file expects a list
-          ;; This test documents the current broken behavior
           (with-temp-buffer
             (org-mode)
-            (should-error (ecard-org-import-file temp-file) :type 'wrong-type-argument)))
+            (should (= 1 (ecard-org-import-file temp-file)))
+            (let ((vcards (ecard-org-buffer-to-vcards)))
+              (should (= (length vcards) 1))
+              (should (string= "Import Test"
+                               (ecard-get-property-value (car vcards) 'fn))))))
       (when (file-exists-p temp-file)
         (delete-file temp-file)))))
 
@@ -685,7 +689,7 @@ Org ID uses plain UUID, vCard UID has urn:uuid: prefix, round-trip preserves bot
         (delete-file temp-file)))))
 
 (ert-deftest ecard-org-test-import-export-file-round-trip ()
-  "Test file export and import round-trip."
+  "Test file export and import round-trip (H-ORG-14)."
   (let ((temp-file (make-temp-file "ecard-org-test" nil ".vcf")))
     (unwind-protect
         (with-temp-buffer
@@ -694,9 +698,14 @@ Org ID uses plain UUID, vCard UID has urn:uuid: prefix, round-trip preserves bot
           ;; Export
           (ecard-org-export-buffer temp-file)
           (should (file-exists-p temp-file))
-          ;; Import - will fail because of single vCard bug
+          ;; Import: a single-vCard file must round-trip back through
+          ;; the compat layer without erroring.
           (erase-buffer)
-          (should-error (ecard-org-import-file temp-file) :type 'wrong-type-argument))
+          (should (= 1 (ecard-org-import-file temp-file)))
+          (let ((vcards (ecard-org-buffer-to-vcards)))
+            (should (= (length vcards) 1))
+            (should (string= "John Doe"
+                             (ecard-get-property-value (car vcards) 'fn)))))
       (when (file-exists-p temp-file)
         (delete-file temp-file)))))
 
@@ -1015,7 +1024,9 @@ should land on :EMAIL_WORK: rather than the catch-all :EMAIL:."
         (delete-file temp-file)))))
 
 (ert-deftest ecard-org-test-import-returns-count ()
-  "Test that import functions return contact count."
+  "Test that import functions return the contact count.
+After H-ORG-14, importing a single-vCard file returns 1, not raising
+`wrong-type-argument'."
   (let ((temp-file (make-temp-file "ecard-org-test" nil ".vcf")))
     (unwind-protect
         (progn
@@ -1023,8 +1034,7 @@ should land on :EMAIL_WORK: rather than the catch-all :EMAIL:."
             (insert (ecard-serialize (ecard-create :fn "Test" :email "test@example.com"))))
           (with-temp-buffer
             (org-mode)
-            ;; Will fail due to single vCard bug
-            (should-error (ecard-org-import-file temp-file) :type 'wrong-type-argument)))
+            (should (= 1 (ecard-org-import-file temp-file)))))
       (when (file-exists-p temp-file)
         (delete-file temp-file)))))
 
@@ -1541,6 +1551,98 @@ collisions trigger the disambiguation."
       (should (string-match-p ":EMAIL_WORK: w@example.com" entry))
       (should (string-match-p ":EMAIL_HOME: h@example.com" entry))
       (should-not (string-match-p "_2:" entry)))))
+
+;;; H-ORG-6, M-ORG-4: buffer-to-vcards / count-contacts honor narrowing
+
+(ert-deftest ecard-org-test-buffer-to-vcards-widens-narrowing ()
+  "`ecard-org-buffer-to-vcards' must scan the entire buffer even when
+the caller has narrowed it to a sub-tree.  The docstring promises
+\"all contacts in current buffer\"."
+  (ecard-org-test-with-temp-org-buffer
+   "* First
+:PROPERTIES:
+:VCARD: t
+:EMAIL: first@example.com
+:END:
+
+* Second
+:PROPERTIES:
+:VCARD: t
+:EMAIL: second@example.com
+:END:
+"
+   (org-back-to-heading t)
+   (org-narrow-to-subtree)
+   (let ((vcards (ecard-org-buffer-to-vcards)))
+     (should (= 2 (length vcards))))
+   ;; Restriction should be preserved across the call.
+   (should (org-buffer-narrowed-p))))
+
+(ert-deftest ecard-org-test-count-contacts-widens-narrowing ()
+  "`ecard-org-count-contacts' must count contacts buffer-wide."
+  (ecard-org-test-with-temp-org-buffer
+   "* A
+:PROPERTIES:
+:VCARD: t
+:END:
+
+* B
+:PROPERTIES:
+:VCARD: t
+:END:
+"
+   (org-back-to-heading t)
+   (org-narrow-to-subtree)
+   (should (= 2 (ecard-org-count-contacts)))))
+
+;;; H-ORG-7, M-ORG-7: import inserts at point, not at point-max
+
+(ert-deftest ecard-org-test-import-buffer-inserts-at-point ()
+  "Import commands honor the docstring and insert at point.
+The new entries should appear *between* the pre-existing first and
+last lines, not appended after them."
+  (let ((temp-file (make-temp-file "ecard-org-test" nil ".vcf")))
+    (unwind-protect
+        (progn
+          (with-temp-file temp-file
+            (insert (ecard-serialize
+                     (ecard-create :fn "Inserted"
+                                   :email "i@example.com"))))
+          (with-temp-buffer
+            (org-mode)
+            (insert "* Top\n* Bottom\n")
+            ;; Position point between the two existing headings.
+            (goto-char (point-min))
+            (forward-line 1)
+            (should (= 1 (ecard-org-import-file temp-file)))
+            ;; The new entry must appear before the bottom heading.
+            (let ((text (buffer-string)))
+              (should (string-match-p "Top" text))
+              (should (string-match-p "Inserted" text))
+              (should (string-match-p "Bottom" text))
+              (should (< (string-match "Top" text)
+                         (string-match "Inserted" text)))
+              (should (< (string-match "Inserted" text)
+                         (string-match "Bottom" text))))))
+      (when (file-exists-p temp-file)
+        (delete-file temp-file)))))
+
+;;; M-ORG-6: import refuses to write into a non-org-mode buffer
+
+(ert-deftest ecard-org-test-import-rejects-non-org-buffer ()
+  "Importing into a buffer that is not in `org-mode' must raise."
+  (let ((temp-file (make-temp-file "ecard-org-test" nil ".vcf")))
+    (unwind-protect
+        (progn
+          (with-temp-file temp-file
+            (insert (ecard-serialize
+                     (ecard-create :fn "X" :email "x@example.com"))))
+          (with-temp-buffer
+            ;; Stay in `fundamental-mode' on purpose.
+            (should-error (ecard-org-import-file temp-file)
+                          :type 'user-error)))
+      (when (file-exists-p temp-file)
+        (delete-file temp-file)))))
 
 ;;; H-ORG-5: VCARD property is truthy/falsy, not just present/absent
 
