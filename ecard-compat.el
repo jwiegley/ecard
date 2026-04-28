@@ -406,23 +406,33 @@ Returns alist like ((\"TYPE\" . \"home,work\"))."
 
 (defun ecard-compat--parse-legacy-params (param-string _version)
   "Parse legacy parameter string PARAM-STRING.
-Returns alist of parameters."
+Returns alist of parameters.
+
+H-COMPAT-8 in REVIEW-FINDINGS.md: the previous implementation passed
+`omit-nulls = t' and a whitespace separator pattern to `split-string',
+which silently swallowed empty components in legacy 2.1 inputs like
+`TEL;;VOICE:'.  Some BlackBerry / older Outlook exports rely on
+position-significant empty parameters; dropping them lost a real
+parameter.  Split *without* omit-nulls (so empties are preserved),
+then trim whitespace and skip the genuinely-empty tokens before
+emitting key/value pairs."
   (when (and param-string (not (string-empty-p param-string)))
-    (let ((params (split-string param-string ";" t "[ \t]*"))
+    (let ((tokens (mapcar #'string-trim
+                          (split-string param-string ";")))
           (result nil))
-      (dolist (param params)
-        (if (string-match "^\\([^=]+\\)=\\(.+\\)$" param)
-            ;; PARAM=value format (3.0 style, but also in 2.1 for some params)
+      (dolist (param tokens)
+        (unless (string-empty-p param)
+          (cond
+           ((string-match "^\\([^=]+\\)=\\(.*\\)$" param)
             (let ((key (upcase (match-string 1 param)))
                   (val (match-string 2 param)))
-              ;; Remove quotes if present
               (when (and (>= (length val) 2)
                          (= (aref val 0) ?\")
                          (= (aref val (1- (length val))) ?\"))
                 (setq val (substring val 1 -1)))
-              (push (cons key val) result))
-          ;; Parameter without value (2.1 style type indicators)
-          (push (cons (upcase param) t) result)))
+              (push (cons key val) result)))
+           (t
+            (push (cons (upcase param) t) result)))))
       (nreverse result))))
 
 (defun ecard-compat--parse-legacy-property (line version)
@@ -453,21 +463,60 @@ Returns nil for lines that don't match property format (including binary data)."
 
 ;;; Media type detection
 
+(defconst ecard-compat--image-type-alist
+  '(("JPEG" . "image/jpeg")
+    ("JPG"  . "image/jpeg")
+    ("GIF"  . "image/gif")
+    ("PNG"  . "image/png")
+    ("BMP"  . "image/bmp")
+    ("TIFF" . "image/tiff")
+    ("TIF"  . "image/tiff")
+    ("WEBP" . "image/webp")
+    ("PS"   . "application/postscript")
+    ("PDF"  . "application/pdf"))
+  "Mapping from a vCard 2.1/3.0 image-type tag to its IANA media type.
+Used by `ecard-compat--detect-media-type' so that legacy `TYPE=GIF' on
+a PHOTO no longer becomes the wrong default `image/jpeg'.")
+
+(defconst ecard-compat--audio-type-alist
+  '(("WAVE" . "audio/wav")
+    ("WAV"  . "audio/wav")
+    ("PCM"  . "audio/basic")
+    ("AIFF" . "audio/x-aiff")
+    ("MP3"  . "audio/mpeg")
+    ("OGG"  . "audio/ogg"))
+  "Mapping from a vCard 2.1/3.0 SOUND TYPE tag to its IANA media type.")
+
 (defun ecard-compat--detect-media-type (prop-name params)
   "Detect media type for PROP-NAME with PARAMS.
-Returns string like \"image/jpeg\" or nil."
+Returns string like \"image/jpeg\" or nil.
+
+Per RFC 2426 §2.6 a vCard 2.1/3.0 PHOTO/LOGO/SOUND carries a TYPE
+parameter that names the format (e.g. `TYPE=GIF') rather than a media
+type.  The previous fallback always returned `image/jpeg' for PHOTO,
+so a GIF photo round-tripped to vCard 4.0 with a wrong MEDIATYPE.
+Look the format tag up in `ecard-compat--image-type-alist' /
+`ecard-compat--audio-type-alist' and only fall back to the default
+when the tag is unrecognised."
   (let ((type-param (cdr (assoc "TYPE" params)))
         (value-param (cdr (assoc "VALUE" params))))
     (cond
-     ;; If VALUE=uri, it's already a URI
-     ((and value-param (string= (downcase value-param) "uri"))
+     ((and value-param (eq value-param t)) nil)
+     ((and (stringp value-param) (string= (downcase value-param) "uri"))
       nil)
 
-     ;; If TYPE parameter specifies media type
-     ((and type-param (string-match-p "/" type-param))
+     ((and type-param (stringp type-param) (string-match-p "/" type-param))
       type-param)
 
-     ;; Default media types by property
+     ((and (stringp type-param)
+           (member prop-name '("PHOTO" "LOGO")))
+      (or (cdr (assoc (upcase type-param) ecard-compat--image-type-alist))
+          "image/jpeg"))
+
+     ((and (stringp type-param) (string= prop-name "SOUND"))
+      (or (cdr (assoc (upcase type-param) ecard-compat--audio-type-alist))
+          "audio/basic"))
+
      ((string= prop-name "PHOTO") "image/jpeg")
      ((string= prop-name "LOGO") "image/png")
      ((string= prop-name "SOUND") "audio/basic")
@@ -482,29 +531,55 @@ VALUE is property value (string or list).
 PARAMS is alist of parameters.
 GROUP is optional group string.
 
-Performance: Uses O(1) cons instead of O(n) append.
-Note: Properties are stored in reverse order of appearance, but RFC 6350
-does not mandate property order, and serialization maintains data fidelity."
+Routing rules:
+
+* `VERSION' is never overridden (the caller fixed it to 4.0).
+* A name that maps to a real ecard slot (FN, EMAIL, ADR, ...) is
+  stored on that slot, with `*1' cardinality replacing existing
+  entries and `*' cardinality prepending via cons (O(1)).
+* `X-*' extended properties are routed into the `:extended' alist
+  rather than dropped.  H-COMPAT-9 -- Outlook (`X-MS-OL-...'),
+  Evolution (`X-EVOLUTION-...'), iOS (`X-PHONETIC-FIRST-NAME'), and
+  many other tools attach essential metadata via X-* properties; the
+  previous `(ecard--slot-exists-p ...)' check returned nil for these
+  symbols and the property was silently lost.
+
+Note: properties on regular slots are stored in reverse order of
+appearance, which RFC 6350 does not constrain."
   (let ((slot (intern (downcase name))))
-    (when (and (ecard--slot-exists-p vc slot)
-               (not (eq slot 'version)))  ; Don't override VERSION
+    (cond
+     ((eq slot 'version) nil)
+
+     ((ecard--slot-exists-p vc slot)
       (let* ((prop (ecard-property
                     :name name
                     :value value
                     :parameters params
                     :group group))
              (existing (ecard--slot-value vc slot)))
-
-        ;; Check cardinality constraints
-        (when (and (ecard--is-cardinality-one-property-p name)
-                   existing)
-          ;; For *1 properties, replace rather than append
+        (cond
+         ((and (ecard--is-cardinality-one-property-p name) existing)
           (ecard--set-slot-value vc slot (list prop)))
+         (t
+          (ecard--set-slot-value vc slot (cons prop existing))))))
 
-        ;; For other properties, prepend using cons - O(1) instead of O(n)
-        (unless (and (ecard--is-cardinality-one-property-p name)
-                     existing)
-          (ecard--set-slot-value vc slot (cons prop existing)))))))
+     ((and (stringp name)
+           (or (string-prefix-p "X-" name)
+               (string-prefix-p "x-" (downcase name))))
+      (let* ((key (upcase name))
+             (prop (ecard-property
+                    :name key
+                    :value value
+                    :parameters params
+                    :group group))
+             (extended (ecard-extended vc))
+             (cell (assoc key extended)))
+        (cond
+         (cell
+          (setcdr cell (append (cdr cell) (list prop))))
+         (t
+          (setf (ecard-extended vc)
+                (cons (cons key (list prop)) extended)))))))))
 
 (defun ecard-compat--build-ecard-40 (fn properties)
   "Build vCard 4.0 object from FN and PROPERTIES list.
@@ -822,19 +897,21 @@ Returns alist of parameters suitable for vCard 3.0."
           (setq has-encoding t)
           (push param converted))
 
-         ;; CHARSET parameter - already present
-         ((string= name "CHARSET")
-          (push param converted))
+         ;; CHARSET parameter is forbidden in vCard 3.0 (RFC 2426 §5
+         ;; eliminates it).  Drop it on the way out so strict 3.0
+         ;; readers (Address Book, Outlook 2003) accept the card.
+         ((string= name "CHARSET") nil)
 
          ;; Other parameters - keep as-is
          (t
           (push param converted)))))
 
-    ;; Add CHARSET=UTF-8 if value has non-ASCII and no encoding specified
-    (when (and (ecard-compat--needs-quoted-printable-p value)
-               (not has-encoding)
-               (not (member prop-name '("PHOTO" "LOGO" "SOUND" "KEY"))))
-      (push (cons "CHARSET" "UTF-8") converted))
+    ;; H-COMPAT-4: do NOT emit `CHARSET=UTF-8' on vCard 3.0 output.
+    ;; RFC 2426 §5 explicitly removed CHARSET from the parameter set;
+    ;; 3.0 values are always UTF-8 in transit.  Adding the parameter
+    ;; broke strict readers.  Suppress the previous fallback that
+    ;; injected CHARSET=UTF-8 for non-ASCII values.
+    (ignore prop-name value has-encoding)
 
     (nreverse converted)))
 

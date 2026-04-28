@@ -594,12 +594,17 @@ END:VCARD"))
     (should (string-match-p "NICKNAME:Janie,JayJay" vcard-30))))
 
 (ert-deftest ecard-compat-serialize-non-ascii ()
-  "Test vCard 3.0 serialization with non-ASCII characters.
-Should add CHARSET=UTF-8 parameter."
+  "vCard 3.0 serialization with non-ASCII characters.
+
+H-COMPAT-4 in REVIEW-FINDINGS.md: RFC 2426 §5 explicitly removed the
+CHARSET parameter from the 3.0 spec; values in 3.0 are UTF-8 by
+construction.  Emitting `FN;CHARSET=UTF-8:...' was non-conforming
+and rejected by strict readers (Address Book, Outlook 2003).  The
+serializer must emit the value verbatim with NO charset parameter."
   (let* ((vc (ecard-create :fn "José García"))
          (vcard-30 (ecard-compat-serialize vc)))
-    ;; Should contain CHARSET=UTF-8 for non-ASCII
-    (should (string-match-p "FN;CHARSET=UTF-8:José García" vcard-30))))
+    (should (string-match-p "FN:José García" vcard-30))
+    (should-not (string-match-p "CHARSET=UTF-8" vcard-30))))
 
 (ert-deftest ecard-compat-serialize-photo-data-uri ()
   "Test vCard 3.0 serialization with PHOTO as data URI.
