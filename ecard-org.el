@@ -251,6 +251,29 @@ Used for efficient vCard to Org conversion."
           (push (cons ecard-slot (list (cons org-prop params))) result))))
     result))
 
+(defun ecard-org--escape-prop-value (s)
+  "Escape S for safe placement on a single Org `:KEY: VALUE' line.
+Embedded CR/LF break Org's `:PROPERTIES:'/`:END:' parser, so they are
+folded to a single space.  No other transformation is performed; the
+caller is responsible for whatever round-trippable encoding it wants."
+  (if (stringp s)
+      (replace-regexp-in-string "[\r\n]+" " " s)
+    (format "%s" s)))
+
+(defun ecard-org--sanitize-heading (s)
+  "Sanitize S for safe insertion as the text of an Org heading.
+Strips leading `*' characters and any embedded line breaks so the
+resulting line cannot be confused with a sibling/child heading or with
+the start of a properties drawer.  Returns the empty string when S is
+nil or non-string."
+  (cond
+   ((or (null s) (not (stringp s))) "")
+   (t
+    (let ((flat (replace-regexp-in-string "[\r\n]+" " " s)))
+      ;; Drop leading `*' (any number, plus separating whitespace) so a
+      ;; pathological FN like "* Bob *" cannot reopen a heading.
+      (replace-regexp-in-string "\\`\\*+[ \t]*" "" flat)))))
+
 ;;; Org to vCard Conversion
 
 (defun ecard-org-entry-to-ecard ()
@@ -416,15 +439,23 @@ Example:
                          (formatted-value (ecard-org--format-ecard-value value ecard-slot)))
                     (push (cons prop-name formatted-value) properties)))))))))
 
-    ;; Format as Org entry
-    (concat
-     (format "%s %s\n" stars fn)
-     ":PROPERTIES:\n"
-     (mapconcat (lambda (p)
-                  (format ":%s: %s" (car p) (cdr p)))
-                (nreverse properties)
-                "\n")
-     "\n:END:\n")))
+    ;; Format as Org entry.  Sanitize the heading so wild FN values
+    ;; (containing newlines or leading asterisks) cannot break the
+    ;; surrounding outline structure, and escape every property value
+    ;; so embedded CR/LF cannot escape the drawer onto a stray line.
+    (let ((safe-fn (ecard-org--sanitize-heading fn)))
+      (when (string-empty-p safe-fn)
+        (setq safe-fn "Unknown"))
+      (concat
+       (format "%s %s\n" stars safe-fn)
+       ":PROPERTIES:\n"
+       (mapconcat (lambda (p)
+                    (format ":%s: %s"
+                            (car p)
+                            (ecard-org--escape-prop-value (cdr p))))
+                  (nreverse properties)
+                  "\n")
+       "\n:END:\n"))))
 
 ;;; Interactive Export Commands
 

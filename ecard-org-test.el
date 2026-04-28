@@ -1460,5 +1460,67 @@ END:VCARD"))
               (should (string= (ecard-get-property-value vc1 'title)
                                (ecard-get-property-value vc2 'title))))))))))
 
+;;; H-ORG-1, H-ORG-2, M-ORG-3: Special-character escaping in Org output
+
+(ert-deftest ecard-org-test-escape-newlines-in-property-values ()
+  "Ensure embedded newlines in vCard values do not break the Org drawer.
+A NOTE with literal LF characters must not produce a property line that
+spans multiple physical lines (which would terminate the drawer early)."
+  (let* ((vc (ecard-create :fn "Newline Test"))
+         (_ (ecard-add-property vc 'note "Line one\nLine two\nLine three"))
+         (entry (ecard-org-ecard-to-entry vc 1)))
+    ;; Drawer must be syntactically intact: exactly one :PROPERTIES: and
+    ;; one :END:, with the NOTE on a single physical line.
+    (should (string-match-p ":PROPERTIES:" entry))
+    (should (string-match-p ":END:" entry))
+    (with-temp-buffer
+      (org-mode)
+      (insert entry)
+      (goto-char (point-min))
+      ;; The drawer parser should recognize the property; re-parsing
+      ;; must succeed without losing the NOTE.
+      (let ((vc2 (ecard-org-entry-to-ecard)))
+        (should vc2)
+        (let ((note (ecard-get-property-value vc2 'note)))
+          (should note)
+          ;; Newlines are folded to spaces, but content survives.
+          (should (string-match-p "Line one" note))
+          (should (string-match-p "Line two" note))
+          (should (string-match-p "Line three" note)))))))
+
+(ert-deftest ecard-org-test-escape-cr-in-property-values ()
+  "CR characters must also be folded so they cannot terminate a line."
+  (let* ((vc (ecard-create :fn "CR Test"))
+         (_ (ecard-add-property vc 'note "before\rafter"))
+         (entry (ecard-org-ecard-to-entry vc 1)))
+    ;; The raw CR must not survive into the Org property line.
+    (should-not (string-match-p ":NOTE:[^\n]*\r" entry))))
+
+(ert-deftest ecard-org-test-heading-strips-leading-asterisks ()
+  "FN values starting with `*' must not be interpreted as headings.
+A pathological FN like \"* Bob *\" would otherwise insert what looks
+like a top-level Org heading."
+  (let* ((vc (ecard-create :fn "* Bob *"))
+         (entry (ecard-org-ecard-to-entry vc 2)))
+    ;; The heading line should start with the requested level (`** '),
+    ;; followed by the cleaned FN; the leading `* ' from FN must be gone.
+    (should (string-match-p "\\`\\*\\* Bob" entry))
+    (should-not (string-match-p "\\`\\*\\*\\* " entry))))
+
+(ert-deftest ecard-org-test-heading-strips-newlines ()
+  "Newlines in FN must not produce a multi-line Org heading."
+  (let* ((vc (ecard-create :fn "Alice\nBob"))
+         (entry (ecard-org-ecard-to-entry vc 1)))
+    ;; The first line must contain both names joined into one heading.
+    (let ((first-line (car (split-string entry "\n"))))
+      (should (string-match-p "Alice" first-line))
+      (should (string-match-p "Bob" first-line)))))
+
+(ert-deftest ecard-org-test-heading-empty-fn-uses-unknown ()
+  "An empty or whitespace-only FN should fall back to \"Unknown\"."
+  (let* ((vc (ecard-create :fn "***"))
+         (entry (ecard-org-ecard-to-entry vc 1)))
+    (should (string-match-p "\\`\\* Unknown" entry))))
+
 (provide 'ecard-org-test)
 ;;; ecard-org-test.el ends here
