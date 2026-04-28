@@ -556,6 +556,63 @@ END:VCARD"
                        "Very Long Name That Continues On Next Line"))))))
 
 ;; ============================================================================
+;; Internal Metadata (file-path / valid-p / modified-p / source-version)
+;; ============================================================================
+
+(ert-deftest ecard-tools-test-file-path-roundtrips ()
+  "C8: `ecard-tools-vcard-file-path' must persist through the setter.
+Previously the setter refused to store internal metadata, so file-path
+was permanently nil."
+  (let* ((tmp (make-temp-file "ecard-fp-" nil ".vcf"))
+         (vcards (unwind-protect
+                     (progn
+                       (with-temp-file tmp
+                         (insert ecard-tools-test--simple-vcard))
+                       (ecard-tools-parse-file tmp))
+                   (when (file-exists-p tmp) (delete-file tmp)))))
+    (should (= (length vcards) 1))
+    (let ((vc (car vcards)))
+      (should (equal (ecard-tools-vcard-file-path vc) tmp))
+      (should (eq (ecard-tools-vcard-valid-p vc) t))
+      (should-not (ecard-tools-vcard-modified-p vc)))))
+
+(ert-deftest ecard-tools-test-internal-metadata-not-serialized ()
+  "Internal metadata must not appear in the serialized vCard text."
+  (let ((vc (ecard-tools-vcard--create :fn "Alice" :email "a@example.com")))
+    (ecard-tools--set-extended-property vc 'file-path "/tmp/a.vcf")
+    (ecard-tools--set-extended-property vc 'modified-p t)
+    (let ((text (ecard-tools-serialize vc)))
+      (should-not (string-match-p "FILE-PATH" text))
+      (should-not (string-match-p "MODIFIED-P" text))
+      (should-not (string-match-p "VALID-P" text))
+      (should-not (string-match-p "SOURCE-VERSION" text)))))
+
+(ert-deftest ecard-tools-test-source-version-preserves-4-0 ()
+  "C7: a vCard parsed from 4.0 source must round-trip as 4.0."
+  (let* ((text (concat "BEGIN:VCARD\r\n"
+                       "VERSION:4.0\r\n"
+                       "FN:Alice 4-0\r\n"
+                       "EMAIL:a@example.com\r\n"
+                       "END:VCARD\r\n"))
+         (vc (with-temp-buffer
+               (insert text)
+               (car (ecard-tools-parse-buffer (current-buffer))))))
+    (should (string-match-p "VERSION:4\\.0" (ecard-tools-serialize vc)))
+    (should-not (string-match-p "VERSION:3\\.0" (ecard-tools-serialize vc)))))
+
+(ert-deftest ecard-tools-test-source-version-preserves-3-0 ()
+  "C7: a vCard parsed from 3.0 source must serialize back as 3.0."
+  (let* ((text (concat "BEGIN:VCARD\r\n"
+                       "VERSION:3.0\r\n"
+                       "FN:Bob 3-0\r\n"
+                       "EMAIL;TYPE=WORK:b@example.com\r\n"
+                       "END:VCARD\r\n"))
+         (vc (with-temp-buffer
+               (insert text)
+               (car (ecard-tools-parse-buffer (current-buffer))))))
+    (should (string-match-p "VERSION:3\\.0" (ecard-tools-serialize vc)))))
+
+;; ============================================================================
 ;; Run Tests
 ;; ============================================================================
 

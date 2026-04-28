@@ -111,15 +111,16 @@ ARGS are keyword arguments compatible with the old struct."
 
     (if raw
         ;; Parse from raw text
-        (let* ((converted (ecard-tools--convert-vcard-3-to-4 raw))
+        (let* ((source-version (ecard-tools--detect-source-version raw))
+               (converted (ecard-tools--convert-vcard-3-to-4 raw))
                (vc (with-temp-buffer
                      (insert converted)
                      (car (ecard-parse-buffer-multiple)))))
-          ;; Store extra properties
           (ecard-tools--set-extended-property vc 'file-path file-path)
           (ecard-tools--set-extended-property vc 'modified-p nil)
           (ecard-tools--set-extended-property vc 'valid-p t)
           (ecard-tools--set-extended-property vc 'raw raw)
+          (ecard-tools--set-extended-property vc 'source-version source-version)
           vc)
 
       ;; Create new vcard
@@ -593,31 +594,59 @@ ARGS are keyword arguments compatible with the old struct."
 ;; Helper Functions
 ;; ============================================================================
 
+(defconst ecard-tools--internal-metadata-keys
+  '(file-path valid-p modified-p raw source-version)
+  "Keys held in `ecard-tools--metadata' rather than the vCard :extended slot.
+These are tool-layer metadata that must not appear in serialized vCards.")
+
+(defvar ecard-tools--metadata
+  (make-hash-table :test 'eq :weakness 'key)
+  "Weak hash table mapping ecard objects to internal metadata alists.
+Keyed by `eq' on the ecard struct itself; cleaned up automatically when the
+struct becomes unreachable.  Values are alists of (PROPERTY . VALUE) pairs.")
+
 (defun ecard-tools--get-extended-property (vc property)
-  "Get extended PROPERTY from ecard object VC."
-  (let ((extended (ecard-extended vc)))
-    (let ((val (cdr (assoc property extended))))
-      (if (eq val nil)
-          (if (eq property 'valid-p) t nil)
-        val))))
+  "Get extended PROPERTY from ecard object VC.
+For internal metadata keys (`ecard-tools--internal-metadata-keys'), reads
+from the weak metadata table; otherwise reads from VC's :extended slot."
+  (if (memq property ecard-tools--internal-metadata-keys)
+      (let* ((meta (gethash vc ecard-tools--metadata))
+             (cell (assq property meta)))
+        (cond (cell (cdr cell))
+              ((eq property 'valid-p) t)
+              (t nil)))
+    (let* ((extended (ecard-extended vc))
+           (cell (assoc property extended)))
+      (and cell (cdr cell)))))
 
 (defun ecard-tools--set-extended-property (vc property value)
   "Set extended PROPERTY in ecard object VC to VALUE.
-Store internal metadata separately so it doesn't interfere with serialization."
-  ;; Don't store our internal metadata in the extended properties
-  ;; as ecard will try to serialize them as vCard properties
-  ;; Instead, store them in a separate place or skip them
-  (unless (memq property '(file-path valid-p modified-p raw))
-    ;; Only store actual vCard extended properties
+Internal metadata keys are stored in a weak hash table so they don't
+appear in serialized vCard output; other keys go into the :extended slot
+as legitimate X-* properties."
+  (if (memq property ecard-tools--internal-metadata-keys)
+      (let* ((meta (gethash vc ecard-tools--metadata))
+             (cell (assq property meta)))
+        (if cell
+            (setcdr cell value)
+          (puthash vc (cons (cons property value) meta)
+                   ecard-tools--metadata)))
     (let* ((extended (ecard-extended vc))
-           (existing (assoc property extended)))
-      (if existing
-          (setcdr existing value)
-        (setf (ecard-extended vc) (cons (cons property value) extended))))))
+           (cell (assoc property extended)))
+      (if cell
+          (setcdr cell value)
+        (setf (ecard-extended vc)
+              (cons (cons property value) extended))))))
 
 ;; ============================================================================
 ;; Parsing and Serialization
 ;; ============================================================================
+
+(defun ecard-tools--detect-source-version (text)
+  "Return source vCard version string detected in TEXT, or \"4.0\".
+Only \"3.0\" and \"4.0\" are recognized; anything else is treated as 4.0."
+  (cond ((string-match "VERSION:3\\.0" text) "3.0")
+        (t "4.0")))
 
 (defun ecard-tools-parse-file (file-path)
   "Parse VCard file at FILE-PATH and return list of ecard objects."
@@ -625,15 +654,16 @@ Store internal metadata separately so it doesn't interfere with serialization."
       (let* ((text (with-temp-buffer
                      (insert-file-contents file-path)
                      (buffer-string)))
+             (source-version (ecard-tools--detect-source-version text))
              (converted-text (ecard-tools--convert-vcard-3-to-4 text))
              (vcards (with-temp-buffer
                        (insert converted-text)
                        (ecard-parse-buffer-multiple))))
-        ;; Set file-path and raw on each vcard
         (dolist (vc vcards)
           (ecard-tools--set-extended-property vc 'file-path file-path)
           (ecard-tools--set-extended-property vc 'valid-p t)
-          (ecard-tools--set-extended-property vc 'modified-p nil))
+          (ecard-tools--set-extended-property vc 'modified-p nil)
+          (ecard-tools--set-extended-property vc 'source-version source-version))
         vcards)
     (error (signal 'ecard-parse-error
                    (list (format "Error reading file %s: %s"
@@ -643,29 +673,26 @@ Store internal metadata separately so it doesn't interfere with serialization."
   "Parse VCard entries from BUFFER, optionally tracking SOURCE-PATH.
 BUFFER should be a buffer object. The buffer must be alive when this
 function is called."
-  ;; Extract text immediately while buffer is alive
   (let* ((text (with-current-buffer buffer (buffer-string)))
+         (source-version (ecard-tools--detect-source-version text))
          (converted-text (ecard-tools--convert-vcard-3-to-4 text))
          (vcards (condition-case _err
                      (with-temp-buffer
                        (insert converted-text)
                        (ecard-parse-buffer-multiple))
-                   ;; Handle parsing errors gracefully - return partial results
                    (ecard-parse-error
-                    ;; Try to parse what we can by creating a minimal vcard
                     (list (ecard-tools--create-minimal-vcard-from-text text)))
                    (ecard-validation-error
-                    ;; Validation errors during parse - create minimal vcard
                     (list (ecard-tools--create-minimal-vcard-from-text text)))
                    (error
-                    ;; Any other error - return empty minimal vcard
                     (list (ecard-tools--create-minimal-vcard-from-text text))))))
     (when source-path
       (dolist (vc vcards)
         (ecard-tools--set-extended-property vc 'file-path source-path)))
     (dolist (vc vcards)
       (ecard-tools--set-extended-property vc 'valid-p t)
-      (ecard-tools--set-extended-property vc 'modified-p nil))
+      (ecard-tools--set-extended-property vc 'modified-p nil)
+      (ecard-tools--set-extended-property vc 'source-version source-version))
     vcards))
 
 (defun ecard-tools--create-minimal-vcard-from-text (text)
@@ -685,10 +712,16 @@ Used when parsing fails."
     vc))
 
 (defun ecard-tools-serialize (vc)
-  "Serialize ecard object VC to VCard 3.0 format string.
-Since ecard.el outputs vCard 4.0, this converts back to 3.0."
-  (let ((v4-text (ecard-serialize vc)))
-    (ecard-tools--convert-vcard-4-to-3 v4-text)))
+  "Serialize ecard object VC to a vCard text string.
+Honors the original source version when known: a vCard parsed from a
+3.0 source is emitted as 3.0; a 4.0 source (or one with no detectable
+version metadata) is emitted as 4.0.  This avoids the silent 4.0→3.0
+downgrade that breaks round-trip with native ecard.el consumers."
+  (let* ((source-version (ecard-tools--get-extended-property vc 'source-version))
+         (v4-text (ecard-serialize vc)))
+    (if (equal source-version "3.0")
+        (ecard-tools--convert-vcard-4-to-3 v4-text)
+      v4-text)))
 
 ;; ============================================================================
 ;; Utility Functions
