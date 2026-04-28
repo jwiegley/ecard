@@ -1,0 +1,23 @@
+ecard-tools-adapter.el
+  f65bdb2513851dfd 98-119,167-172,177,182
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.3.5",
+  "base_commit_sha": "181f3c803553f11ad7a633c19cac7a92dfadc3f5",
+  "prompts": {
+    "f65bdb2513851dfd": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "0d0ec4ab-1882-46fb-963d-9f430d72a2db",
+        "model": "claude-opus-4-7"
+      },
+      "human_author": "John Wiegley <johnw@newartisans.com>",
+      "messages": [],
+      "total_additions": 154,
+      "total_deletions": 24,
+      "accepted_lines": 2285,
+      "overriden_lines": 0
+    }
+  }
+}
