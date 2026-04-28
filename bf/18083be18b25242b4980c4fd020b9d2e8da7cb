@@ -1,0 +1,29 @@
+ecard-carddav-sync.el
+  f65bdb2513851dfd 51,330-333,337,349-353,359-362,450-453,457
+ecard-carddav-mock.el
+  f65bdb2513851dfd 165-170,619-624,736-739,741
+ecard-carddav.el
+  f65bdb2513851dfd 1104-1107,1111
+ecard-carddav-test.el
+  f65bdb2513851dfd 861-934
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.3.5",
+  "base_commit_sha": "bf18083be18b25242b4980c4fd020b9d2e8da7cb",
+  "prompts": {
+    "f65bdb2513851dfd": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "0d0ec4ab-1882-46fb-963d-9f430d72a2db",
+        "model": "claude-opus-4-7"
+      },
+      "human_author": "John Wiegley <johnw@newartisans.com>",
+      "messages": [],
+      "total_additions": 0,
+      "total_deletions": 0,
+      "accepted_lines": 488,
+      "overriden_lines": 0
+    }
+  }
+}
