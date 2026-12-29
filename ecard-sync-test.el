@@ -14,6 +14,9 @@
 (require 'ert)
 (require 'ecard)
 (require 'ecard-sync)
+(require 'ecard-compat)
+(require 'subr-x)
+(require 'ecard-carddav-mock)
 
 ;; The H-SYNC-1 host-allow-list tests rely on `let'-binding
 ;; `url-http-target-url' so the helpers in ecard-sync.el see the
@@ -822,6 +825,344 @@ server is unconfigured."
                                   :username "u" :password "p")))
     (should (equal (ecard-sync--allowed-hosts-for-server)
                    '("dav.example.org")))))
+
+;;; Lossless sync
+
+(defconst ecard-sync-test--apple-card
+  (concat "BEGIN:VCARD\r\n"
+          "VERSION:3.0\r\n"
+          "PRODID:-//Apple Inc.//macOS 27.3//EN\r\n"
+          "N:Griffen;Gabe;;;\r\n"
+          "FN:Gabe Griffen\r\n"
+          "EMAIL;type=INTERNET;type=WORK;type=pref:ggriffin@usbnc.org\r\n"
+          "item1.TEL;type=pref:916-555-1212\r\n"
+          "item1.X-ABLabel:Desk\r\n"
+          "PHOTO;ENCODING=b;TYPE=JPEG:/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB\r\n"
+          " AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/\r\n"
+          "X-ABUID:ABCD:ABPerson\r\n"
+          "UID:uid-1\r\n"
+          "REV:20261229T204012Z\r\n"
+          "END:VCARD\r\n")
+  "A card as Apple Contacts stores it, with lines the sync does not map.")
+
+(defun ecard-sync-test--sync (org-text server-text)
+  "Sync the entry ORG-TEXT against a server that holds SERVER-TEXT.
+Return (SENT ORG), where SENT is the text that was put, or nil if
+nothing was, and ORG is the text of the entry afterwards."
+  (with-temp-buffer
+    (org-mode)
+    (insert org-text)
+    (goto-char (point-min))
+    (let ((resource (ecard-carddav-resource
+                     :url "https://t.invalid/v.vcf" :path "v.vcf" :etag "a"
+                     :ecard (ecard-compat-parse server-text)
+                     :ecard-data server-text
+                     :line-endings 'crlf))
+          (ecard-sync--resource-cache nil)
+          sent)
+      (cl-letf (((symbol-function 'ecard-sync--get-addressbook)
+                 (lambda () 'mock-ab))
+                ((symbol-function 'ecard-sync--find-resource-by-uid)
+                 (lambda (&rest _)
+                   (cons resource (oref resource ecard))))
+                ((symbol-function 'ecard-carddav-put-data)
+                 (lambda (_ab _path text _version &rest _)
+                   ;; As the real function does before it sends.
+                   (setq text (replace-regexp-in-string "\n" "\r\n" text)
+                         sent text)
+                   (ecard-carddav-resource
+                    :url "https://t.invalid/v.vcf" :path "v.vcf" :etag "b"
+                    :ecard (ecard-compat-parse text)
+                    :ecard-data text))))
+        (ecard-sync--do-entry))
+      (list sent (buffer-string)))))
+
+(defun ecard-sync-test--lines (text)
+  "Return the logical lines of vCard TEXT."
+  (ecard-sync--logical-lines text))
+
+(ert-deftest ecard-sync-test-second-email-reaches-server ()
+  "An address that only Org has is added to the server's card.
+The entry was synced before this version recorded a base, and the
+server's REV is newer than SYNCED, so the server is preferred: the
+old merge took the server's one address for the whole list."
+  (pcase-let ((`(,sent ,org)
+               (ecard-sync-test--sync
+                (concat "* Gabe Griffen\n:PROPERTIES:\n:ID: uid-1\n"
+                        ":EMAIL: ggriffin@usbnc.org\n"
+                        ":EMAIL2: rbc4ccountant@gmail.com\n"
+                        ":SYNCED: [2026-12-29 Tue 09:27]\n:END:\n")
+                ecard-sync-test--apple-card)))
+    (should sent)
+    (let ((lines (ecard-sync-test--lines sent)))
+      (should (member "EMAIL;type=INTERNET;type=WORK;type=pref:ggriffin@usbnc.org"
+                      lines))
+      (should (member "EMAIL:rbc4ccountant@gmail.com" lines)))
+    (should (string-match-p "^:EMAIL: +ggriffin@usbnc.org$" org))
+    (should (string-match-p "^:EMAIL2: +rbc4ccountant@gmail.com$" org))
+    (should (string-match-p "^:PHONE: +916-555-1212$" org))
+    (should (string-match-p "^:SYNC_BASE: +1 " org))))
+
+(ert-deftest ecard-sync-test-unmapped-lines-survive ()
+  "Every line of the server's card that the merge does not change stays.
+That covers parameters, groups, the photograph and the properties
+of other clients.  Only REV changes, and one line is added."
+  (pcase-let ((`(,sent ,_org)
+               (ecard-sync-test--sync
+                (concat "* Gabe Griffen\n:PROPERTIES:\n:ID: uid-1\n"
+                        ":EMAIL: ggriffin@usbnc.org\n"
+                        ":EMAIL2: rbc4ccountant@gmail.com\n:END:\n")
+                ecard-sync-test--apple-card)))
+    (let ((before (ecard-sync-test--lines ecard-sync-test--apple-card))
+          (after (ecard-sync-test--lines sent)))
+      (dolist (line before)
+        (unless (string-prefix-p "REV:" line)
+          (should (member line after))))
+      (should (= (length after) (1+ (length before))))
+      (should-not (member "REV:20261229T204012Z" after)))))
+
+(ert-deftest ecard-sync-test-nothing-to-do-sends-nothing ()
+  "When the server holds what Org holds, nothing is put."
+  (pcase-let ((`(,sent ,org)
+               (ecard-sync-test--sync
+                (concat "* Gabe Griffen\n:PROPERTIES:\n:ID: uid-1\n"
+                        ":EMAIL: GGriffin@usbnc.org\n"
+                        ":PHONE: (916) 555-1212\n:END:\n")
+                ecard-sync-test--apple-card)))
+    (should-not sent)
+    ;; Org's own spelling of a value is left alone.
+    (should (string-match-p "^:EMAIL: +GGriffin@usbnc.org$" org))
+    (should (string-match-p "^:PHONE: +(916) 555-1212$" org))))
+
+(ert-deftest ecard-sync-test-merge-combines-each-family ()
+  "E-mail addresses, phones, addresses and categories are combined.
+This holds whichever side is preferred."
+  (dolist (prefer '(t nil))
+    (let* ((ecard-sync-prefer-local prefer)
+           (local (ecard-create :fn "A B" :email '("a@x.org" "b@x.org")
+                                :tel '("111" "222")))
+           (server (ecard-create :fn "A B" :email '("B@x.org" "c@x.org")
+                                 :tel '("222" "333"))))
+      (ecard-add-property local 'adr '("" "" "1 Main St" "Town" "" "" ""))
+      (ecard-add-property server 'adr '("" "" "2 Oak Ave" "City" "CA" "9" "US"))
+      (ecard-set-property local 'categories '("One" "Two"))
+      (ecard-set-property server 'categories '("Two" "Three"))
+      (let ((merged (ecard-sync--merge-ecards local server)))
+        (should (equal (sort (ecard-sync--slot-keys merged 'email) #'string<)
+                       '("a@x.org" "b@x.org" "c@x.org")))
+        (should (equal (sort (ecard-sync--slot-keys merged 'tel) #'string<)
+                       '("111" "222" "333")))
+        (should (= (length (ecard-get-property-values merged 'adr)) 2))
+        (should (equal (sort (ecard-sync--slot-keys merged 'categories)
+                             #'string<)
+                       '("One" "Three" "Two")))))))
+
+(ert-deftest ecard-sync-test-merge-keeps-server-parameters ()
+  "A value that both sides have keeps the server's parameters."
+  (let ((ecard-sync-prefer-local t)
+        (local (ecard-create :fn "A B" :email "a@x.org"))
+        (server (ecard-create :fn "A B")))
+    (ecard-set-property server 'email "a@x.org"
+                        '(("TYPE" . "work") ("PREF" . "1")))
+    (let ((prop (car (ecard-email (ecard-sync--merge-ecards local server)))))
+      (should (equal (ecard-property-parameters prop)
+                     '(("TYPE" . "work") ("PREF" . "1")))))))
+
+(ert-deftest ecard-sync-test-numbered-properties-to-ecard ()
+  "Every numbered or typed property of a family becomes a value."
+  (with-temp-buffer
+    (org-mode)
+    (insert "* A B\n:PROPERTIES:\n:ID: u\n"
+            ":EMAIL: a@x.org\n:EMAIL2: b@x.org\n:EMAIL3: c@x.org\n"
+            ":EMAIL5: e@x.org\n"
+            ":PHONE: 111\n:PHONE2: 222\n:PHONE_WORK: 333\n:PHONE_WORK2: 444\n"
+            ":ADDRESS: ;;1 Main St;Town;;;\n:ADDRESS2: 2 Oak Ave\n:END:\n")
+    (goto-char (point-min))
+    (let ((vc (ecard-sync-org-to-ecard)))
+      (should (equal (ecard-get-property-values vc 'email)
+                     '("a@x.org" "b@x.org" "c@x.org" "e@x.org")))
+      (should (equal (ecard-get-property-values vc 'tel)
+                     '("111" "222" "333" "444")))
+      (should (equal (ecard-property-parameters (nth 2 (ecard-tel vc)))
+                     '(("TYPE" . "work"))))
+      (should (equal (ecard-get-property-values vc 'adr)
+                     '(("" "" "1 Main St" "Town" "" "" "")
+                       ("" "" "2 Oak Ave" "" "" "" "")))))))
+
+(ert-deftest ecard-sync-test-numbered-properties-from-ecard ()
+  "Values beyond the second get numbered properties, and round-trip."
+  (with-temp-buffer
+    (org-mode)
+    (insert "* A B\n:PROPERTIES:\n:ID: u\n:PHONE_WORK: 333\n:END:\n")
+    (goto-char (point-min))
+    (let ((vc (ecard-create :fn "A B" :uid "u"
+                            :email '("a@x.org" "b@x.org" "c@x.org" "d@x.org")
+                            :tel '("111" "333" "222"))))
+      (ecard-add-property vc 'adr '("" "" "1 Main St" "Town" "" "" ""))
+      (ecard-add-property vc 'adr '("" "" "2 Oak Ave" "City" "" "" ""))
+      (ecard-sync-ecard-to-org vc)
+      (should (equal (org-entry-get (point) "EMAIL") "a@x.org"))
+      (should (equal (org-entry-get (point) "EMAIL2") "b@x.org"))
+      (should (equal (org-entry-get (point) "EMAIL3") "c@x.org"))
+      (should (equal (org-entry-get (point) "EMAIL4") "d@x.org"))
+      (should (equal (org-entry-get (point) "PHONE") "111"))
+      (should (equal (org-entry-get (point) "PHONE2") "222"))
+      ;; A property that already holds a value keeps its name.
+      (should (equal (org-entry-get (point) "PHONE_WORK") "333"))
+      (should (equal (org-entry-get (point) "ADDRESS") ";;1 Main St;Town;;;"))
+      (should (equal (org-entry-get (point) "ADDRESS2") ";;2 Oak Ave;City;;;"))
+      (let ((back (ecard-sync-org-to-ecard)))
+        (dolist (slot '(email tel adr))
+          (should (equal (sort (ecard-sync--slot-keys back slot) #'string<)
+                         (sort (ecard-sync--slot-keys vc slot) #'string<))))))))
+
+(ert-deftest ecard-sync-test-base-round-trip ()
+  "The record of the last sync survives being written and read."
+  (let* ((vc (ecard-create :fn "A B" :email '("a@x.org" "b@x.org")
+                           :tel "111" :note "Hello"))
+         (base (ecard-sync--base-of vc)))
+    (should (equal (ecard-sync--parse-base (ecard-sync--format-base base))
+                   base))
+    (should-not (ecard-sync--parse-base nil))
+    (should-not (ecard-sync--parse-base "9 email=abc"))))
+
+(defun ecard-sync-test--synced-pair ()
+  "Return (ORG SERVER): an entry and a card that a sync has made agree."
+  (pcase-let ((`(,sent ,org)
+               (ecard-sync-test--sync
+                (concat "* Gabe Griffen :Assembly:\n:PROPERTIES:\n:ID: uid-1\n"
+                        ":EMAIL: ggriffin@usbnc.org\n"
+                        ":EMAIL2: rbc4ccountant@gmail.com\n"
+                        ":PHONE2: 916-555-3434\n"
+                        ":ORG: USBNC\n:END:\nA note.\n")
+                ecard-sync-test--apple-card)))
+    (list org sent)))
+
+(ert-deftest ecard-sync-test-second-sync-is-quiet ()
+  "Syncing again right after a sync puts nothing and changes nothing."
+  (pcase-let* ((`(,org ,server) (ecard-sync-test--synced-pair))
+               (`(,sent ,org2) (ecard-sync-test--sync org server)))
+    (should-not sent)
+    (should (equal (replace-regexp-in-string "^:SYNCED:.*\n" "" org)
+                   (replace-regexp-in-string "^:SYNCED:.*\n" "" org2)))))
+
+(ert-deftest ecard-sync-test-deletion-in-org-reaches-server ()
+  "A value deleted in Org is removed from the server's card.
+The lines of its group go with it; the other lines stay."
+  (pcase-let* ((`(,org ,server) (ecard-sync-test--synced-pair))
+               (edited (thread-last org
+                                    (replace-regexp-in-string "^:EMAIL2:.*\n" "")
+                                    (replace-regexp-in-string "^:PHONE: .*\n" "")
+                                    (replace-regexp-in-string "^:ORG:.*\n" "")
+                                    (replace-regexp-in-string " +:Assembly:" "")))
+               (`(,sent ,org2) (ecard-sync-test--sync edited server)))
+    (should sent)
+    (should-not (string-match-p "rbc4ccountant" sent))
+    (should-not (string-match-p "916-555-1212" sent))
+    (should-not (string-match-p "X-ABLabel" sent))
+    (should-not (string-match-p "^ORG" sent))
+    (should-not (string-match-p "^CATEGORIES" sent))
+    (should (string-match-p "ggriffin@usbnc.org" sent))
+    (should (string-match-p "916-555-3434" sent))
+    (should (string-match-p "^PHOTO" sent))
+    (should (string-match-p "^NOTE:A note" sent))
+    (should-not (string-match-p "rbc4ccountant" org2))))
+
+(ert-deftest ecard-sync-test-deletion-on-server-reaches-org ()
+  "A value deleted on the server is removed from the Org entry."
+  (pcase-let* ((`(,org ,server) (ecard-sync-test--synced-pair))
+               (edited (thread-last server
+                                    (replace-regexp-in-string
+                                     "^EMAIL:rbc4ccountant@gmail.com\r\n" "")
+                                    (replace-regexp-in-string "^ORG:.*\r\n" "")
+                                    (replace-regexp-in-string "^NOTE:.*\r\n" "")
+                                    (replace-regexp-in-string "^CATEGORIES:.*\r\n" "")))
+               (`(,sent ,org2) (ecard-sync-test--sync org edited)))
+    (should-not (equal edited server))
+    (should-not sent)
+    (should-not (string-match-p "rbc4ccountant" org2))
+    (should-not (string-match-p "^:EMAIL2:" org2))
+    (should-not (string-match-p "^:ORG:" org2))
+    (should-not (string-match-p "A note" org2))
+    (should-not (string-match-p ":Assembly:" org2))
+    (should (string-match-p "^:EMAIL: +ggriffin@usbnc.org$" org2))
+    (should (string-match-p "^:PHONE2: +916-555-3434$" org2))))
+
+(ert-deftest ecard-sync-test-addition-and-deletion-cross ()
+  "An addition on one side and a deletion on the other both hold."
+  (pcase-let* ((`(,org ,server) (ecard-sync-test--synced-pair))
+               (org-edited (replace-regexp-in-string
+                            "^:EMAIL2:.*\n" ":EMAIL2: new@x.org\n" org))
+               (server-edited (replace-regexp-in-string
+                               "^END:VCARD" "TEL:707-555-0000\r\nEND:VCARD"
+                               server))
+               (`(,sent ,org2) (ecard-sync-test--sync org-edited
+                                                      server-edited)))
+    (should (string-match-p "^EMAIL:new@x.org" sent))
+    (should-not (string-match-p "rbc4ccountant" sent))
+    (should (string-match-p "707-555-0000" sent))
+    (should (string-match-p "707-555-0000" org2))
+    (should-not (string-match-p "rbc4ccountant" org2))))
+
+(ert-deftest ecard-sync-test-single-value-follows-the-change ()
+  "With a record, the side that changed a single value wins."
+  (let* ((base-vc (ecard-create :fn "A B" :note "old" :bday "1980-02-03"))
+         (base (ecard-sync--base-of base-vc))
+         (ecard-sync-prefer-local nil)
+         (merged (ecard-sync--merge-ecards
+                  (ecard-create :fn "A B" :note "new" :bday "19800203")
+                  (ecard-create :fn "A B" :note "old")
+                  base)))
+    (should (equal (ecard-get-property-value merged 'note) "new"))
+    ;; The server dropped the birthday; Org only respelled it.
+    (should-not (ecard-get-property-value merged 'bday))))
+
+(ert-deftest ecard-sync-test-mock-server-end-to-end ()
+  "Against the mock CardDAV server, a sync adds, and the next one deletes."
+  (let* ((mock (ecard-carddav-mock-server-create
+                :base-url "https://test.example.com"))
+         (path "/addressbooks/user/contacts/uid-1.vcf")
+         (card (ecard-create :fn "Gabe Griffen" :uid "uid-1"
+                             :rev "20261229T204012Z"))
+         (ecard-sync--addressbook-cache nil)
+         (ecard-sync--resource-cache nil)
+         (ecard-sync-addressbook-name nil)
+         (stored (lambda ()
+                   (oref (gethash path
+                                  (oref (gethash "/addressbooks/user/contacts/"
+                                                 (oref mock addressbooks))
+                                        resources))
+                         ecard-data))))
+    (ecard-set-property card 'email "ggriffin@usbnc.org"
+                        '(("TYPE" . "work") ("PREF" . "1")))
+    (ecard-carddav-mock-add-addressbook
+     mock "/addressbooks/user/contacts/" "Test Contacts" "Test")
+    (ecard-carddav-mock-put-ecard mock path card)
+    (ecard-carddav-mock-install mock)
+    (unwind-protect
+        (let ((ecard-sync-server
+               (ecard-carddav-server-create
+                :url "https://test.example.com"
+                :auth (ecard-carddav-auth-basic-create
+                       :username "user" :password "pass"))))
+          (with-temp-buffer
+            (org-mode)
+            (insert "* Gabe Griffen\n:PROPERTIES:\n:ID: uid-1\n"
+                    ":EMAIL: ggriffin@usbnc.org\n"
+                    ":EMAIL2: rbc4ccountant@gmail.com\n"
+                    ":SYNCED: [2026-12-29 Tue 09:27]\n:END:\n")
+            (goto-char (point-min))
+            (ecard-sync-entry)
+            (let ((text (funcall stored)))
+              (should (string-match-p "^EMAIL;[^:\n]*PREF=1[^:\n]*:ggriffin@usbnc.org"
+                                      text))
+              (should (string-match-p "^EMAIL:rbc4ccountant@gmail.com" text)))
+            (org-delete-property "EMAIL2")
+            (ecard-sync-entry)
+            (let ((text (funcall stored)))
+              (should (string-match-p "ggriffin@usbnc.org" text))
+              (should-not (string-match-p "rbc4ccountant" text)))))
+      (ecard-carddav-mock-uninstall))))
 
 (provide 'ecard-sync-test)
 ;;; ecard-sync-test.el ends here

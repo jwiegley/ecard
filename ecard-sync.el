@@ -28,15 +28,25 @@
 ;; Org-contacts properties mapped:
 ;; - FN: headline text (formatted name)
 ;; - N: split from headline (structured name)
-;; - EMAIL/EMAIL2: :EMAIL and :EMAIL2 properties
-;; - TEL: :PHONE property
-;; - ADR: :ADDRESS property (structured)
+;; - EMAIL: :EMAIL, :EMAIL2, :EMAIL3, ... properties
+;; - TEL: :PHONE, :PHONE2, ... properties
+;; - ADR: :ADDRESS, :ADDRESS2, ... properties (structured)
+;;   A name with a type, such as :PHONE_WORK:, is read as well.
 ;; - ORG: :ORG property
 ;; - NOTE: entry body text (below property drawer)
 ;; - BDAY: :BIRTHDAY property
 ;; - GEO: :LOCATION property (lat,lon)
 ;; - CATEGORIES: org tags
 ;; - UID: org :ID property (unified identifier)
+;;
+;; Merging:
+;; - No value that either side has is lost: e-mail addresses, phone
+;;   numbers, addresses and tags are combined from both sides.
+;; - The :SYNC_BASE: property records what both sides held at the last
+;;   sync, so that a value deleted on one side is removed from the
+;;   other instead of coming back.
+;; - The server's card is edited line by line, never rewritten, so
+;;   whatever the sync does not map stays as the server has it.
 ;;
 ;; ID Synchronization:
 ;; - The org :ID property is used directly as the vCard UID
@@ -48,6 +58,8 @@
 
 (require 'ecard)
 (require 'ecard-carddav)
+(require 'ecard-compat)
+(require 'cl-lib)
 (require 'org)
 (require 'org-element)
 (require 'subr-x)
@@ -405,12 +417,207 @@ Returns t if the list is nil or if all property values are empty."
                   (ecard-sync--empty-value-p (ecard-property-value prop)))
                 prop-list)))
 
+;;; Value identity
+
+(defun ecard-sync--component-string (component)
+  "Return COMPONENT of a structured value as one string.
+A component may itself be a list of sub-components."
+  (cond
+   ((null component) "")
+   ((listp component) (mapconcat #'ecard-sync--component-string component ","))
+   (t component)))
+
+(defun ecard-sync--geo-text (value)
+  "Return GEO VALUE as \"LAT,LON\", or nil if it is not a position.
+VALUE is a geo URI, as vCard 4.0 has it, or the pair of vCard 3.0,
+whose separator is a semicolon."
+  (let ((text (string-trim (ecard-sync--component-string value))))
+    (when (string-match
+           "\\`\\(?:geo:\\)?\\(-?[0-9.]+\\)[,;]\\(-?[0-9.]+\\)" text)
+      (format "%s,%s" (match-string 1 text) (match-string 2 text)))))
+
+(defun ecard-sync--squeeze (string)
+  "Trim STRING and collapse each run of white space to one space."
+  (string-trim (replace-regexp-in-string "[ \t\r\n]+" " " string)))
+
+(defun ecard-sync--value-key (slot value)
+  "Return the string that identifies VALUE of property SLOT, or nil.
+Two values with the same key are the same piece of contact data, so
+a difference that carries no meaning does not make them distinct:
+the case of an e-mail address, the punctuation of a phone number,
+trailing empty address components, the departments after the
+organization name.  A blank value has no key."
+  (let ((key
+         (pcase slot
+           ((or 'email 'fn)
+            (downcase (ecard-sync--squeeze
+                       (ecard-sync--component-string value))))
+           ('tel (let* ((text (ecard-sync--component-string value))
+                        (digits (replace-regexp-in-string "[^0-9+]" "" text)))
+                   (if (string-empty-p digits)
+                       (downcase (ecard-sync--squeeze text))
+                     digits)))
+           ((or 'adr 'n)
+            (let ((parts (mapcar (lambda (part)
+                                   (downcase
+                                    (ecard-sync--squeeze
+                                     (ecard-sync--component-string part))))
+                                 (if (listp value)
+                                     value
+                                   (list "" "" value)))))
+              (while (and parts (string-empty-p (car (last parts))))
+                (setq parts (butlast parts)))
+              (mapconcat #'identity parts "\x1f")))
+           ('org (ecard-sync--squeeze
+                  (ecard-sync--component-string
+                   (if (listp value) (car value) value))))
+           ('geo (or (ecard-sync--geo-text value)
+                     (ecard-sync--squeeze
+                      (ecard-sync--component-string value))))
+           ('bday (let ((text (ecard-sync--squeeze
+                               (ecard-sync--component-string value))))
+                    (if (string-match-p
+                         "\\`[0-9]\\{4\\}-?[0-9]\\{2\\}-?[0-9]\\{2\\}\\'" text)
+                        (replace-regexp-in-string "-" "" text)
+                      text)))
+           ;; An Org tag cannot hold what a category can, so a category
+           ;; is known by the tag that stands for it.
+           ('categories
+            (replace-regexp-in-string
+             "[^[:alnum:]_@#%]" "_"
+             (ecard-sync--squeeze (ecard-sync--component-string value))))
+           (_ (ecard-sync--squeeze (ecard-sync--component-string value))))))
+    (unless (string-empty-p key)
+      key)))
+
+(defun ecard-sync--property-key (slot prop)
+  "Return the key of ecard property PROP in SLOT, or nil if it is blank."
+  (ecard-sync--value-key slot (ecard-property-value prop)))
+
+;;; Org property families
+
+(defconst ecard-sync--families
+  '((email . "EMAIL") (tel . "PHONE") (adr . "ADDRESS"))
+  "The vCard slots that hold several values, and their Org property.
+The first value is stored under the name itself, the others under
+the name with a number: EMAIL, EMAIL2, EMAIL3.  A name with a type,
+such as PHONE_WORK or PHONE_WORK2, is read as well.")
+
+(defun ecard-sync--family-properties (name)
+  "Return the properties of family NAME in the entry at point.
+The result is a list of (PROPERTY TYPE VALUE): the properties
+without a type first, by number, then those with a type.  TYPE is
+nil or the lower-case type in the property's name.  Properties
+without a value are left out."
+  (let ((regexp (format "\\`%s\\(?:_\\([A-Z]+\\)\\)?\\([0-9]*\\)\\'" name))
+        (case-fold-search nil)
+        found)
+    (dolist (cell (org-entry-properties nil 'standard))
+      (let ((property (upcase (car cell))))
+        (when (string-match regexp property)
+          (let ((type (match-string 1 property))
+                (number (if (string-empty-p (match-string 2 property))
+                            1
+                          (string-to-number (match-string 2 property))))
+                (value (string-trim
+                        (or (ecard-sync--clean-string (cdr cell)) ""))))
+            (unless (string-empty-p value)
+              (push (list (list (if type 1 0) (or type "") number)
+                          property (and type (downcase type)) value)
+                    found))))))
+    (mapcar #'cdr
+            (sort found
+                  (lambda (a b)
+                    (let ((x (car a)) (y (car b)))
+                      (or (< (nth 0 x) (nth 0 y))
+                          (and (= (nth 0 x) (nth 0 y))
+                               (or (string< (nth 1 x) (nth 1 y))
+                                   (and (string= (nth 1 x) (nth 1 y))
+                                        (< (nth 2 x) (nth 2 y))))))))))))
+
+(defun ecard-sync--org-value (slot text)
+  "Return the vCard value of SLOT that the Org property text TEXT stands for."
+  (if (eq slot 'adr)
+      (if (string-match-p ";" text)
+          (split-string text ";")
+        (list "" "" text "" "" "" ""))
+    text))
+
+(defun ecard-sync--org-text (slot value)
+  "Return the Org property text for VALUE of SLOT."
+  (if (and (eq slot 'adr) (listp value))
+      (mapconcat #'ecard-sync--component-string value ";")
+    (ecard-sync--component-string value)))
+
+(defun ecard-sync--write-family (slot name props)
+  "Make the Org properties of family NAME hold the values of PROPS.
+PROPS is the list of ecard properties of SLOT.  A property of the
+entry whose value is among them stays as it is, name and text.  One
+whose value is not is deleted, and each value that no property holds
+yet goes to the first free name: NAME, NAME2, NAME3."
+  (let* ((wanted (delq nil (mapcar (lambda (prop)
+                                     (let ((key (ecard-sync--property-key
+                                                 slot prop)))
+                                       (and key (cons key prop))))
+                                   props)))
+         (present nil))
+    (dolist (item (ecard-sync--family-properties name))
+      (let ((key (ecard-sync--value-key
+                  slot (ecard-sync--org-value slot (nth 2 item)))))
+        (if (and (assoc key wanted) (not (member key present)))
+            (push key present)
+          (org-delete-property (nth 0 item)))))
+    (let ((taken (mapcar #'car (ecard-sync--family-properties name)))
+          (number 1))
+      (dolist (cell wanted)
+        (unless (member (car cell) present)
+          (push (car cell) present)
+          (let (property)
+            (while (progn
+                     (setq property (if (= number 1)
+                                        name
+                                      (format "%s%d" name number))
+                           number (1+ number))
+                     (member property taken)))
+            (org-set-property
+             property
+             (ecard-sync--org-text slot
+                                   (ecard-property-value (cdr cell))))))))))
+
+(defun ecard-sync--write-property (name text slot)
+  "Set Org property NAME of the entry at point to TEXT, or delete it.
+A nil or blank TEXT deletes the property.  Nothing is written when
+the property already holds that value of SLOT, however it spells it."
+  (let ((current (org-entry-get (point) name)))
+    (cond
+     ((or (null text) (string-blank-p text))
+      (when current
+        (org-delete-property name)))
+     ((not (and current
+                (equal (ecard-sync--value-key slot current)
+                       (ecard-sync--value-key slot text))))
+      (org-set-property name text)))))
+
+(defun ecard-sync--entry-body ()
+  "Return the text below the meta-data of the entry at point, or nil."
+  (save-excursion
+    (org-back-to-heading t)
+    (let ((end (org-entry-end-position)))
+      (org-end-of-meta-data t)
+      (let ((text (string-trim
+                   (buffer-substring-no-properties (min (point) end) end))))
+        (unless (string-empty-p text)
+          text)))))
+
 ;;; Org-to-ecard conversion
 
 ;;;###autoload
 (defun ecard-sync-org-to-ecard ()
   "Convert current org headline to ecard object.
-Returns a new ecard object with properties extracted from org entry."
+Returns a new ecard object with properties extracted from org entry.
+Every property of a family in `ecard-sync--families' becomes one
+value: EMAIL, EMAIL2 and EMAIL_WORK give three EMAIL properties, the
+last with the parameter TYPE=work."
   (interactive)
   (unless (derived-mode-p 'org-mode)
     (user-error "Not in org-mode buffer"))
@@ -423,52 +630,38 @@ Returns a new ecard object with properties extracted from org entry."
            (fn (string-trim headline))
            (n (ecard-sync--split-name fn))
            (props (org-entry-properties))
-           (email (ecard-sync--clean-string (cdr (assoc "EMAIL" props))))
-           (email2 (ecard-sync--clean-string (cdr (assoc "EMAIL2" props))))
-           (phone (ecard-sync--clean-string (cdr (assoc "PHONE" props))))
-           (address (ecard-sync--clean-string (cdr (assoc "ADDRESS" props))))
            (org-name (ecard-sync--clean-string (cdr (assoc "ORG" props))))
-           (note (ecard-sync--clean-string
-                  (save-excursion
-                    (let ((body-end (org-entry-end-position)))
-                      (org-end-of-meta-data t)
-                      (let ((text (string-trim
-                                   (buffer-substring-no-properties
-                                    (point) body-end))))
-                        (unless (string-empty-p text) text))))))
+           (note (ecard-sync--clean-string (ecard-sync--entry-body)))
            (birthday (ecard-sync--clean-string (cdr (assoc "BIRTHDAY" props))))
            (location (ecard-sync--clean-string (cdr (assoc "LOCATION" props))))
            (org-id (cdr (assoc "ID" props)))
            (vc (ecard-create :fn fn :n n)))
 
-      ;; Add email(s)
-      (when (and email (not (string-empty-p email)))
-        (ecard-set-property vc 'email email))
-      (when (and email2 (not (string-empty-p email2)))
-        (ecard-add-property vc 'email email2))
-
-      ;; Add phone
-      (when (and phone (not (string-empty-p phone)))
-        (ecard-set-property vc 'tel phone))
-
-      ;; Add address (parse as structured if contains semicolons)
-      (when (and address (not (string-empty-p address)))
-        (let ((adr-components (if (string-match-p ";" address)
-                                  (split-string address ";")
-                                (list "" "" address "" "" "" ""))))
-          (ecard-set-property vc 'adr adr-components)))
+      ;; Add the values of each family, in the order of their properties
+      (dolist (family ecard-sync--families)
+        (let ((slot (car family))
+              seen)
+          (dolist (item (ecard-sync--family-properties (cdr family)))
+            (let* ((value (ecard-sync--org-value slot (nth 2 item)))
+                   (key (ecard-sync--value-key slot value)))
+              (when (and key (not (member key seen)))
+                (push key seen)
+                (ecard-add-property
+                 vc slot value
+                 (and (nth 1 item)
+                      (list (cons "TYPE" (nth 1 item))))))))))
 
       ;; Add organization
-      (when (and org-name (not (string-empty-p org-name)))
-        (ecard-set-property vc 'org (list org-name)))
+      (when (and org-name (not (string-blank-p org-name)))
+        (ecard-set-property vc 'org (list (string-trim org-name))))
 
       ;; Add note
       (when (and note (not (string-empty-p note)))
         (ecard-set-property vc 'note note))
 
       ;; Add birthday
-      (when (and birthday (not (string-empty-p birthday)))
-        (ecard-set-property vc 'bday birthday))
+      (when (and birthday (not (string-blank-p birthday)))
+        (ecard-set-property vc 'bday (string-trim birthday)))
 
       ;; Add location as GEO
       (when (and location (not (string-empty-p location)))
@@ -478,7 +671,8 @@ Returns a new ecard object with properties extracted from org entry."
 
       ;; Add tags as categories
       (when tags
-        (ecard-set-property vc 'categories tags))
+        (ecard-set-property vc 'categories
+                            (mapcar #'substring-no-properties tags)))
 
       ;; Use org ID as vCard UID
       (when (and org-id (not (string-empty-p org-id)))
@@ -498,8 +692,13 @@ Returns a new ecard object with properties extracted from org entry."
 
 ;;;###autoload
 (defun ecard-sync-ecard-to-org (vc &optional update-id)
-  "Update current org headline from ecard object VC.
-If UPDATE-ID is non-nil, also update the org :ID property from the vCard UID."
+  "Make the current org headline hold what ecard object VC holds.
+If UPDATE-ID is non-nil, also update the org :ID property from the vCard UID.
+
+The entry mirrors VC in everything that the sync maps: a value that
+VC lacks is removed from the entry, which is how a deletion on the
+server reaches Org.  The headline is the exception: it is never
+rewritten from the vCard's FN."
   (unless (derived-mode-p 'org-mode)
     (user-error "Not in org-mode buffer"))
   (unless (ecard-p vc)
@@ -509,74 +708,62 @@ If UPDATE-ID is non-nil, also update the org :ID property from the vCard UID."
     (org-back-to-heading t)
 
     (let ((uid (ecard-get-property-value vc 'uid))
-          (emails (ecard-get-property-values vc 'email))
-          (tel (ecard-get-property-value vc 'tel))
-          (adr (ecard-get-property-value vc 'adr))
           (org-name (ecard-get-property-value vc 'org))
           (note (ecard-get-property-value vc 'note))
           (bday (ecard-get-property-value vc 'bday))
           (geo (ecard-get-property-value vc 'geo))
-          (categories (ecard-get-property-value vc 'categories)))
+          (categories (apply #'append
+                             (mapcar (lambda (value)
+                                       (if (listp value) value (list value)))
+                                     (ecard-get-property-values
+                                      vc 'categories)))))
 
       ;; Update org ID if requested (when adopting server's UID)
       (when (and update-id uid)
         (org-set-property "ID" uid))
 
-      ;; Set EMAIL and EMAIL2
-      (when emails
-        (let ((email1 (car emails))
-              (email2 (cadr emails)))
-          (when (and email1 (not (string-blank-p email1)))
-            (org-set-property "EMAIL" email1))
-          (when (and email2 (not (string-blank-p email2)))
-            (org-set-property "EMAIL2" email2))))
+      ;; EMAIL, EMAIL2, ..., PHONE, PHONE2, ..., ADDRESS, ADDRESS2, ...
+      (dolist (family ecard-sync--families)
+        (ecard-sync--write-family (car family) (cdr family)
+                                  (ecard--slot-value vc (car family))))
 
-      ;; Set PHONE
-      (when (and tel (not (string-blank-p tel)))
-        (org-set-property "PHONE" tel))
+      (ecard-sync--write-property
+       "ORG" (and org-name
+                  (ecard-sync--component-string
+                   (if (listp org-name) (car org-name) org-name)))
+       'org)
+      (ecard-sync--write-property "BIRTHDAY" bday 'bday)
+      (ecard-sync--write-property
+       "LOCATION" (and geo (ecard-sync--geo-text geo)) 'geo)
 
-      ;; Set ADDRESS
-      (when adr
-        (let ((adr-str (if (listp adr)
-                           (mapconcat #'identity adr ";")
-                         adr)))
-          (when (not (string-blank-p adr-str))
-            (org-set-property "ADDRESS" adr-str))))
-
-      ;; Set ORG
-      (when org-name
-        (let ((org-str (if (listp org-name)
-                           (car org-name)
-                         org-name)))
-          (when (and org-str (not (string-blank-p org-str)))
-            (org-set-property "ORG" org-str))))
-
-      ;; Set body text from NOTE
-      (when (and note (not (string-blank-p note)))
-        ;; Remove legacy :NOTE: property if present
-        (org-back-to-heading t)
-        (when (org-entry-get (point) "NOTE")
+      ;; The body is the NOTE.  A legacy :NOTE: property gives way to it.
+      (org-back-to-heading t)
+      (let ((body (ecard-sync--entry-body))
+            (text (and note (not (string-blank-p note)) (string-trim note))))
+        (when (and text (org-entry-get (point) "NOTE"))
           (org-delete-property "NOTE"))
-        ;; Replace body text
-        (org-back-to-heading t)
-        (let ((body-end (org-entry-end-position)))
-          (org-end-of-meta-data t)
-          (delete-region (point) body-end)
-          (insert note "\n")))
-
-      ;; Set BIRTHDAY
-      (when (and bday (not (string-blank-p bday)))
-        (org-set-property "BIRTHDAY" bday))
-
-      ;; Set LOCATION from GEO
-      (when geo
-        (let ((location (ecard-sync--format-location geo)))
-          (when (and location (not (string-blank-p location)))
-            (org-set-property "LOCATION" location))))
+        (unless (equal (and body (ecard-sync--squeeze body))
+                       (and text (ecard-sync--squeeze text)))
+          (org-back-to-heading t)
+          (let ((body-end (org-entry-end-position)))
+            (org-end-of-meta-data t)
+            (delete-region (min (point) body-end) body-end)
+            (when text
+              (insert text "\n")))))
 
       ;; Set tags from CATEGORIES
-      (when (and categories (listp categories))
-        (org-set-tags categories)))))
+      (org-back-to-heading t)
+      (let ((tags (delete-dups
+                   (delq nil (mapcar (lambda (category)
+                                       (and (stringp category)
+                                            (ecard-sync--value-key
+                                             'categories category)))
+                                     categories)))))
+        (unless (equal (sort (copy-sequence tags) #'string<)
+                       (sort (mapcar #'substring-no-properties
+                                     (org-get-tags nil t))
+                             #'string<))
+          (org-set-tags tags))))))
 
 ;;; Server operations
 
@@ -738,55 +925,240 @@ appear does not affect equivalence."
           (lambda (a b)
             (string< (format "%s" (car a)) (format "%s" (car b)))))))
 
-(defun ecard-sync--merge-ecards (local-vc server-vc)
+;;; Last-synced state
+
+(defcustom ecard-sync-base-property "SYNC_BASE"
+  "Org property that records what an entry held when it was last synced.
+The value names, for each property that the sync maps, the values
+that Org and the server agreed on, each as a short hash.  With that
+record the next sync can tell a value that one side has added from a
+value that the other side has deleted, and so carry a deletion over
+instead of bringing the value back.
+
+An entry without the property has not been synced by this version:
+its first sync keeps every value that either side has."
+  :type 'string
+  :group 'ecard-sync)
+
+(defconst ecard-sync--base-slots '(email tel adr org note bday geo categories)
+  "The slots whose last-synced values are recorded.")
+
+(defun ecard-sync--key-hash (key)
+  "Return the short hash that stands for value key KEY in the record."
+  (substring (md5 (encode-coding-string key 'utf-8)) 0 8))
+
+(defun ecard-sync--slot-keys (vc slot)
+  "Return the keys of the values of SLOT in ecard VC, each once, in order."
+  (let (keys)
+    (dolist (prop (ecard--slot-value vc slot))
+      (let ((value (ecard-property-value prop)))
+        (dolist (item (if (and (eq slot 'categories) (listp value))
+                          value
+                        (list value)))
+          (let ((key (ecard-sync--value-key slot item)))
+            (when (and key (not (member key keys)))
+              (push key keys))))))
+    (nreverse keys)))
+
+(defun ecard-sync--base-of (vc)
+  "Return the record of ecard VC: an alist of (SLOT . HASHES)."
+  (mapcar (lambda (slot)
+            (cons slot (mapcar #'ecard-sync--key-hash
+                               (ecard-sync--slot-keys vc slot))))
+          ecard-sync--base-slots))
+
+(defun ecard-sync--format-base (base)
+  "Return the text of record BASE for `ecard-sync-base-property'."
+  (mapconcat #'identity
+             (cons "1"
+                   (delq nil
+                         (mapcar (lambda (cell)
+                                   (and (cdr cell)
+                                        (format "%s=%s" (car cell)
+                                                (mapconcat #'identity
+                                                           (cdr cell) ","))))
+                                 base)))
+             " "))
+
+(defun ecard-sync--parse-base (text)
+  "Return the record that TEXT of `ecard-sync-base-property' holds.
+Return nil when TEXT is nil or not in a format this version knows,
+so that such an entry is merged as one that was never synced."
+  (let ((words (and text (split-string text "[ \t]+" t))))
+    (when (equal (car words) "1")
+      (mapcar (lambda (slot)
+                (let ((prefix (format "%s=" slot)))
+                  (cons slot
+                        (cl-some (lambda (word)
+                                   (and (string-prefix-p prefix word)
+                                        (split-string
+                                         (substring word (length prefix))
+                                         "," t)))
+                                 (cdr words)))))
+              ecard-sync--base-slots))))
+
+;;; Merge
+
+(defun ecard-sync--keyed (vc slot)
+  "Return the values of SLOT in ecard VC as an alist of (KEY . PROPERTY).
+Blank values and repeated ones are left out."
+  (let (cells)
+    (dolist (prop (ecard--slot-value vc slot))
+      (let ((key (ecard-sync--property-key slot prop)))
+        (when (and key (not (assoc key cells)))
+          (push (cons key prop) cells))))
+    (nreverse cells)))
+
+(defun ecard-sync--merge-values (slot local-vc server-vc base)
+  "Merge the values of the many-valued SLOT of LOCAL-VC and SERVER-VC.
+Return the list of properties of the result.
+
+A value that both sides have is kept, as the server's property, which
+carries the parameters that Org cannot hold.  A value that one side
+alone has is kept as well, unless BASE shows that both sides had it
+at the last sync: then the other side has deleted it since, and it
+goes.  Without BASE nothing is ever taken for a deletion."
+  (let* ((local (ecard-sync--keyed local-vc slot))
+         (server (ecard-sync--keyed server-vc slot))
+         (known (and base (cdr (assq slot base))))
+         (kept-p (lambda (key other)
+                   (or (assoc key other)
+                       (null base)
+                       (not (member (ecard-sync--key-hash key) known)))))
+         (from-server (cl-remove-if-not
+                       (lambda (cell) (funcall kept-p (car cell) local))
+                       server))
+         (from-local (cl-remove-if-not
+                      (lambda (cell) (funcall kept-p (car cell) server))
+                      local)))
+    (mapcar #'cdr
+            (if ecard-sync-prefer-local
+                (append (mapcar (lambda (cell)
+                                  (or (assoc (car cell) server) cell))
+                                from-local)
+                        (cl-remove-if (lambda (cell) (assoc (car cell) local))
+                                      from-server))
+              (append from-server
+                      (cl-remove-if (lambda (cell) (assoc (car cell) server))
+                                    from-local))))))
+
+(defun ecard-sync--merge-value (slot local-vc server-vc base)
+  "Merge the single value of SLOT of LOCAL-VC and SERVER-VC.
+Return a list of one property, or nil.
+
+When both sides hold the same value, the server's property stands.
+Otherwise BASE decides: the side that still holds what both held at
+the last sync has not changed, so the other side's value stands,
+even when that is no value at all.  Where BASE cannot decide, the
+side that `ecard-sync-prefer-local' names wins if it has a value,
+and the other side if it has none (H-SYNC-4)."
+  (let* ((local (car (ecard-sync--keyed local-vc slot)))
+         (server (car (ecard-sync--keyed server-vc slot)))
+         (known (car (cdr (assq slot base))))
+         (same-p (lambda (cell)
+                   (equal (and cell (ecard-sync--key-hash (car cell)))
+                          known)))
+         (winner (cond
+                  ((equal (car local) (car server)) server)
+                  ((and base (funcall same-p local)) server)
+                  ((and base (funcall same-p server)) local)
+                  (ecard-sync-prefer-local (or local server))
+                  (t (or server local)))))
+    (and winner (list (cdr winner)))))
+
+(defun ecard-sync--merge-categories (local-vc server-vc base)
+  "Merge the categories of LOCAL-VC and SERVER-VC as a set.
+Return the list of properties of the result.  Each category is kept
+or dropped as `ecard-sync--merge-values' keeps or drops a value.  If
+the result is the set that the server has, the server's properties
+are returned as they are."
+  (let* ((local (ecard-sync--slot-keys local-vc 'categories))
+         (server (ecard-sync--slot-keys server-vc 'categories))
+         (known (and base (cdr (assq 'categories base))))
+         (kept-p (lambda (key other)
+                   (or (member key other)
+                       (null base)
+                       (not (member (ecard-sync--key-hash key) known)))))
+         (merged (append
+                  (cl-remove-if-not (lambda (key) (funcall kept-p key local))
+                                    server)
+                  (cl-remove-if (lambda (key)
+                                  (or (member key server)
+                                      (not (funcall kept-p key server))))
+                                local))))
+    (cond
+     ((null merged) nil)
+     ((equal merged server) (ecard--slot-value server-vc 'categories))
+     (t (list (ecard-property :name "CATEGORIES" :value merged))))))
+
+(defun ecard-sync--merge-ecards (local-vc server-vc &optional base)
   "Merge LOCAL-VC and SERVER-VC.
-Returns new ecard object with merged properties.
+Returns new ecard object with the properties that the sync maps.
+BASE is the record of the last sync (see
+`ecard-sync-base-property'), or nil if there is none.
 
-When `ecard-sync-prefer-local' is non-nil, local is authoritative:
-its non-empty values win on every mapped slot, and only when the
-local side is empty do we fall through to the server's value (this
-is the H-SYNC-4 fix: the original code threw the server value away
-unconditionally, so an EMAIL on the server with a blank :EMAIL
-property in org silently lost the server email on the first sync).
+No value that either side has is lost:
 
-When `ecard-sync-prefer-local' is nil, the same logic runs with the
-sides reversed: the server is authoritative but a server-blank slot
-falls through to the local value rather than being deleted.
+- E-mail addresses, phone numbers and addresses are combined; see
+  `ecard-sync--merge-values'.  Categories are combined as a set.
+- ORG, NOTE, BDAY and GEO hold one value each; see
+  `ecard-sync--merge-value'.
+- The name is Org's: the headline is never rewritten from a vCard,
+  so the server's FN stands only when LOCAL-VC has none.  The
+  server's N stands as long as it belongs to the same FN.
 
-Extended properties (X-* slots) follow the same fall-through rule:
-if the preferred side has none, the other side's are used.
+Only BASE lets a value go, and only a value that both sides had at
+the last sync and one of them has deleted since.
 
-The merged vCard's REV is left as the SERVER's REV here.  The caller
-(`ecard-sync--do-entry') compares the merged vCard against the server's
-cached form and stamps a fresh REV only when the merge actually changed
-something — see H-SYNC-2.  This keeps REV meaningful as a content
-fingerprint rather than a sync-event timestamp."
+Extended properties (X-* slots) are carried over from the preferred
+side, or from the other side when that one has none.
+
+The merged vCard's REV is the SERVER's REV.  The caller
+\(`ecard-sync--do-entry') stamps a fresh REV only when the merge
+changes what the server holds — see H-SYNC-2.  This keeps REV
+meaningful as a content fingerprint rather than a sync-event
+timestamp."
   (let ((merged (ecard)))
 
     ;; Set VERSION:4.0
     (setf (ecard-version merged)
           (list (ecard-property :name "VERSION" :value "4.0")))
 
-    ;; H-SYNC-4: the preferred side wins when non-empty; otherwise we
-    ;; fall through to the other side instead of dropping the value.
-    ;; The semantics intentionally diverge from the prior "preferred
-    ;; side is authoritative including its emptiness" rule, because
-    ;; that rule destroyed user data whenever the local headline had
-    ;; not yet had its EMAIL/TEL/etc. filled in.
-    (dolist (slot '(fn n email tel adr org note bday geo categories uid))
-      (let* ((local-val (ecard--slot-value local-vc slot))
-             (server-val (ecard--slot-value server-vc slot))
-             (local-normalized
-              (if (ecard-sync--slot-empty-p local-val) nil local-val))
-             (server-normalized
-              (if (ecard-sync--slot-empty-p server-val) nil server-val))
-             (value (if ecard-sync-prefer-local
-                        (or local-normalized server-normalized)
-                      (or server-normalized local-normalized))))
-        (when value
-          (ecard--set-slot-value merged slot value))))
+    (let* ((local-fn (ecard-sync--keyed local-vc 'fn))
+           (server-fn (ecard-sync--keyed server-vc 'fn))
+           (local-n (ecard-sync--keyed local-vc 'n))
+           (server-n (ecard-sync--keyed server-vc 'n))
+           (fn (car (or local-fn server-fn)))
+           (n (car (if (and local-fn
+                            (not (equal (caar local-fn) (caar server-fn))))
+                       (or local-n server-n)
+                     (or server-n local-n)))))
+      (when fn
+        (ecard--set-slot-value merged 'fn (list (cdr fn))))
+      (when n
+        (ecard--set-slot-value merged 'n (list (cdr n)))))
 
-    ;; Extended (X-*) properties: same fall-through rule.
+    (dolist (slot '(email tel adr))
+      (ecard--set-slot-value
+       merged slot (ecard-sync--merge-values slot local-vc server-vc base)))
+
+    (dolist (slot '(org note bday geo))
+      (ecard--set-slot-value
+       merged slot (ecard-sync--merge-value slot local-vc server-vc base)))
+
+    (ecard--set-slot-value
+     merged 'categories
+     (ecard-sync--merge-categories local-vc server-vc base))
+
+    (let ((uid (if ecard-sync-prefer-local
+                   (or (ecard-sync--keyed local-vc 'uid)
+                       (ecard-sync--keyed server-vc 'uid))
+                 (or (ecard-sync--keyed server-vc 'uid)
+                     (ecard-sync--keyed local-vc 'uid)))))
+      (when uid
+        (ecard--set-slot-value merged 'uid (list (cdar uid)))))
+
+    ;; Extended (X-*) properties: the preferred side's, else the other's.
     (let ((local-ext (ecard-extended local-vc))
           (server-ext (ecard-extended server-vc)))
       (setf (ecard-extended merged)
@@ -795,10 +1167,9 @@ fingerprint rather than a sync-event timestamp."
               (or server-ext local-ext))))
 
     ;; Carry the server's REV through unchanged.  The caller decides
-    ;; whether to bump it based on whether the merge actually changed
-    ;; the payload (H-SYNC-2).  Falling back to the local REV when the
-    ;; server has none keeps a brand-new local-only vCard from losing
-    ;; its REV slot entirely.
+    ;; whether to bump it (H-SYNC-2).  Falling back to the local REV
+    ;; when the server has none keeps a brand-new local-only vCard
+    ;; from losing its REV slot entirely.
     (let ((rev-source-prop
            (or (car (ecard--slot-value server-vc 'rev))
                (car (ecard--slot-value local-vc 'rev)))))
@@ -807,6 +1178,203 @@ fingerprint rather than a sync-event timestamp."
                             (ecard-property-value rev-source-prop))))
 
     merged))
+
+;;; The server's text
+
+;; A vCard on the server holds more than the sync maps: photographs,
+;; labels, the parameters of each value, properties of other clients.
+;; Parsing such a card and writing it out again cannot be trusted to
+;; return every line as it was.  So the sync never rewrites the card.
+;; It takes the server's own text, changes the lines of the values
+;; that the merge changed, and leaves every other line as it stands.
+
+(defconst ecard-sync--line-slots
+  '(("FN" . fn) ("N" . n) ("EMAIL" . email) ("TEL" . tel) ("ADR" . adr)
+    ("ORG" . org) ("NOTE" . note) ("BDAY" . bday) ("GEO" . geo)
+    ("CATEGORIES" . categories) ("UID" . uid) ("REV" . rev))
+  "The vCard properties that the sync maps, and the slot of each.")
+
+(defun ecard-sync--logical-lines (text)
+  "Split vCard TEXT into its logical lines.
+A logical line keeps the line breaks of its folding, as newlines."
+  (let (lines)
+    (dolist (line (split-string text "\r\n\\|\n\\|\r" t))
+      (if (and lines (string-match-p "\\`[ \t]" line))
+          (setcar lines (concat (car lines) "\n" line))
+        (push line lines)))
+    (nreverse lines)))
+
+(defun ecard-sync--line-group (line)
+  "Return the group of logical LINE in lower case, or nil."
+  (and (string-match "\\`\\([A-Za-z0-9-]+\\)\\.[^;:]+[;:]" line)
+       (downcase (match-string 1 line))))
+
+(defun ecard-sync--line-property (line)
+  "Return logical LINE as an ecard property, if the sync maps it.
+Return nil for any other line, and for one that cannot be parsed."
+  (let ((unfolded (replace-regexp-in-string "\n[ \t]" "" line)))
+    (when (and (string-match "\\`\\(?:[A-Za-z0-9-]+\\.\\)?\\([^;:]+\\)[;:]"
+                             unfolded)
+               (assoc (upcase (match-string 1 unfolded))
+                      ecard-sync--line-slots))
+      (condition-case nil
+          (let ((plist (ecard--parse-property-line unfolded)))
+            (ecard-property :group (plist-get plist :group)
+                            :name (plist-get plist :name)
+                            :parameters (plist-get plist :parameters)
+                            :value (plist-get plist :value)))
+        (error nil)))))
+
+(defun ecard-sync--property-slot (prop)
+  "Return the slot of mapped ecard property PROP."
+  (cdr (assoc (ecard-property-name prop) ecard-sync--line-slots)))
+
+(defun ecard-sync--text-ecard (text)
+  "Return an ecard that holds the mapped properties of vCard TEXT.
+Of a property that the sync takes to have one value, only the first
+is taken."
+  (let ((vc (ecard)))
+    (dolist (line (ecard-sync--logical-lines text))
+      (let ((prop (ecard-sync--line-property line)))
+        (when prop
+          (let* ((slot (ecard-sync--property-slot prop))
+                 (current (ecard--slot-value vc slot)))
+            (when (and (or (null current)
+                           (memq slot '(email tel adr categories)))
+                       (or (eq slot 'categories)
+                           (ecard-sync--property-key slot prop)))
+              (ecard--set-slot-value vc slot
+                                     (append current (list prop))))))))
+    vc))
+
+(defun ecard-sync--format-line (prop legacy)
+  "Return ecard property PROP as a folded logical line.
+LEGACY non-nil asks for the form of vCard 3.0."
+  (mapconcat #'identity
+             (ecard--fold-line (if legacy
+                                   (ecard-compat--format-property-30 prop)
+                                 (ecard--format-property prop)))
+             "\n"))
+
+(defun ecard-sync--render (text merged)
+  "Return vCard TEXT changed to hold what ecard MERGED holds.
+The value is a cons (NEW-TEXT . CHANGED).  CHANGED is nil when TEXT
+already holds every value of MERGED and no other value of a mapped
+property; NEW-TEXT then has the lines of TEXT.
+
+A line of TEXT stays as it is unless MERGED lacks its value.  That
+keeps the parameters and the group of a value, and every line that
+the sync does not map.  A value that TEXT lacks gets a new line
+before the end of the card.  When a line goes, the lines that share
+its group go with it: they describe that one value."
+  (let* ((lines (ecard-sync--logical-lines text))
+         (legacy (let ((case-fold-search t))
+                   (cl-some (lambda (line)
+                              (string-match-p "\\`VERSION:[ \t]*[23]\\." line))
+                            lines)))
+         (wanted (mapcar (lambda (cell)
+                           (cons (cdr cell)
+                                 (ecard-sync--keyed merged (cdr cell))))
+                         ecard-sync--line-slots))
+         (categories (ecard-sync--slot-keys merged 'categories))
+         (server-categories
+          (ecard-sync--slot-keys (ecard-sync--text-ecard text) 'categories))
+         (same-categories (equal (sort (copy-sequence categories) #'string<)
+                                 (sort (copy-sequence server-categories)
+                                       #'string<)))
+         (categories-line
+          (and categories
+               (not same-categories)
+               (ecard-sync--format-line
+                (ecard-property :name "CATEGORIES" :value categories)
+                legacy)))
+         (seen nil)
+         (matched nil)
+         (dropped-groups nil)
+         (kept-groups nil)
+         ;; Each entry is (LINE . MAPPED), LINE nil for a line that goes.
+         (entries
+          (mapcar
+           (lambda (line)
+             (let* ((prop (ecard-sync--line-property line))
+                    (slot (and prop (ecard-sync--property-slot prop)))
+                    (group (ecard-sync--line-group line))
+                    (out
+                     (cond
+                      ((null prop) line)
+                      ((eq slot 'categories)
+                       (cond (same-categories line)
+                             ((memq slot seen) nil)
+                             (t categories-line)))
+                      ;; Only the first line of a single value is mapped.
+                      ((and (memq slot seen)
+                            (not (memq slot '(email tel adr))))
+                       line)
+                      (t
+                       (let* ((key (ecard-sync--property-key slot prop))
+                              (cells (assq slot wanted))
+                              (cell (and key (assoc key (cdr cells)))))
+                         (cond
+                          (cell
+                           (setcdr cells (delq cell (cdr cells)))
+                           (push (cons slot key) matched)
+                           line)
+                          ;; A blank line holds no value to remove.
+                          ((null key) line)
+                          ((memq slot '(email tel adr))
+                           (and (member (cons slot key) matched) line))
+                          ((cdr cells)
+                           (let ((first (cadr cells)))
+                             (setcdr cells (delq first (cdr cells)))
+                             (ecard-sync--format-line (cdr first) legacy)))
+                          (t nil)))))))
+               (when prop
+                 (when (ecard-sync--property-key slot prop)
+                   (push slot seen))
+                 (when group
+                   (if out
+                       (push group kept-groups)
+                     (push group dropped-groups))))
+               (cons out (and prop t))))
+           lines))
+         (added
+          (append
+           (and categories-line
+                (not (memq 'categories seen))
+                (list categories-line))
+           (apply #'append
+                  (mapcar (lambda (cells)
+                            (and (not (eq (car cells) 'categories))
+                                 (mapcar (lambda (cell)
+                                           (ecard-sync--format-line
+                                            (cdr cell) legacy))
+                                         (cdr cells))))
+                          wanted))))
+         (out nil)
+         (ended nil))
+    (dolist (entry entries)
+      (let ((line (car entry)))
+        (when (and line
+                   (not (cdr entry))
+                   (let ((group (ecard-sync--line-group line)))
+                     (and group
+                          (member group dropped-groups)
+                          (not (member group kept-groups)))))
+          (setq line nil))
+        (when line
+          (when (and (not ended)
+                     (let ((case-fold-search t))
+                       (string-match-p "\\`END:VCARD[ \t]*\\'" line)))
+            (setq ended t)
+            (dolist (new added)
+              (push new out)))
+          (push line out))))
+    (unless ended
+      (dolist (new added)
+        (push new out)))
+    (setq out (nreverse out))
+    (cons (mapconcat #'identity out "\n")
+          (not (equal out lines)))))
 
 (defun ecard-sync--stamp-rev-if-changed (merged-vc server-vc)
   "Set REV on MERGED-VC only when its payload differs from SERVER-VC.
@@ -983,34 +1551,49 @@ local stub.  Failures now leave the org buffer untouched."
               (setq update-org-id t)
               (setq action "created new vCard with generated UID"))))))
 
-      ;; Determine merge direction from timestamps.
-      (let* ((server-rev (when server-vc
-                           (ecard-get-property-value server-vc 'rev)))
+      ;; Merge against the server's own text where there is one, so
+      ;; that the values compared are the ones `ecard-sync--render'
+      ;; will find in its lines.
+      (let* ((server-text (and server-resource
+                               (oref server-resource ecard-data)))
+             (server-text (and server-text
+                               (not (string-blank-p server-text))
+                               server-text))
+             (server-mapped (if server-text
+                                (ecard-sync--text-ecard server-text)
+                              server-vc))
+             (base (ecard-sync--parse-base
+                    (org-entry-get (point) ecard-sync-base-property)))
+             (server-rev (when server-mapped
+                           (ecard-get-property-value server-mapped 'rev)))
              (ecard-sync-prefer-local
               (ecard-sync--determine-prefer-local synced-string server-rev))
-             (final-vc (if server-vc
-                           (ecard-sync--merge-ecards local-vc server-vc)
-                         local-vc)))
-
-        ;; H-SYNC-2: stamp a fresh REV only when the merged vCard
-        ;; differs from the server's cached vCard.  If we are creating
-        ;; a brand-new contact (no `server-vc'), there is nothing to
-        ;; compare against and a REV is still required by RFC 6350.
-        (if server-vc
-            (ecard-sync--stamp-rev-if-changed final-vc server-vc)
-          (unless (ecard-get-property-value final-vc 'rev)
-            (ecard-set-property
-             final-vc 'rev
-             (format-time-string "%Y%m%dT%H%M%SZ" nil t))))
+             (final-vc (if server-mapped
+                           (ecard-sync--merge-ecards local-vc server-mapped base)
+                         local-vc))
+             (rendered nil))
 
         ;; Ensure UID is set
         (ecard-set-property final-vc 'uid uid)
 
-        ;; H-SYNC-8: PUT BEFORE any buffer mutation.  Capture the new
-        ;; resource (which carries the server-rewritten ETag and may
-        ;; carry a server-rewritten UID) and only then write back to
-        ;; the org buffer.  The `let*' binding is intentionally
-        ;; sequential so a failure in `ecard-carddav-put-ecard' raises
+        ;; H-SYNC-2: stamp a fresh REV only when the merge changes what
+        ;; the server holds.  A brand-new contact (no `server-vc') has
+        ;; nothing to compare against and still needs a REV.
+        (cond
+         (server-text
+          (setq rendered (ecard-sync--render server-text final-vc))
+          (when (cdr rendered)
+            (ecard-set-property
+             final-vc 'rev (format-time-string "%Y%m%dT%H%M%SZ" nil t))
+            (setq rendered (ecard-sync--render server-text final-vc))))
+         (server-vc
+          (ecard-sync--stamp-rev-if-changed final-vc server-vc))
+         ((not (ecard-get-property-value final-vc 'rev))
+          (ecard-set-property
+           final-vc 'rev (format-time-string "%Y%m%dT%H%M%SZ" nil t))))
+
+        ;; H-SYNC-8: PUT BEFORE any buffer mutation.  The `let*' binding
+        ;; is intentionally sequential so a failure of the PUT raises
         ;; before we touch a single org property.
         (let* ((path (if server-resource
                          (oref server-resource url)
@@ -1020,51 +1603,53 @@ local stub.  Failures now leave the org buffer untouched."
                      'crlf))
                (etag (and server-resource (oref server-resource etag)))
                (new-resource
-                (ecard-carddav-put-ecard addressbook path final-vc etag le))
+                (cond
+                 ;; The server already holds the merged values.
+                 ((and rendered (not (cdr rendered)))
+                  server-resource)
+                 (rendered
+                  (let ((text (car rendered)))
+                    (ecard-carddav-put-data
+                     addressbook path text
+                     (if (string-match-p "^VERSION:[ \t]*4" text) "4.0" "3.0")
+                     etag le
+                     ;; The cache wants what the server now holds; if the
+                     ;; card does not parse, the merged values stand in.
+                     (condition-case nil
+                         (ecard-compat-parse text)
+                       (error final-vc)))))
+                 (t
+                  (ecard-carddav-put-ecard addressbook path final-vc etag le))))
                (server-uid-after-put
                 (and (ecard-carddav-resource-p new-resource)
                      (let ((vc (oref new-resource ecard)))
                        (and vc (ecard-get-property-value vc 'uid)))))
-               ;; If the server normalized the UID on PUT (e.g. added
-               ;; a `urn:uuid:' prefix or changed casing), the org
-               ;; entry must adopt that normalized form rather than
-               ;; the value we sent up; otherwise the next sync's
+               ;; If the server normalized the UID on PUT, the org entry
+               ;; must adopt that form; otherwise the next sync's
                ;; UID-based lookup would miss.
-               (final-uid (or server-uid-after-put uid))
-               ;; Server's REV from the PUT response is what other
-               ;; clients will compare against.  Prefer it over our
-               ;; locally-stamped value when present so that mirroring
-               ;; clients see a consistent fingerprint.
-               (final-rev (or (and (ecard-carddav-resource-p new-resource)
-                                   (let ((vc (oref new-resource ecard)))
-                                     (and vc
-                                          (ecard-get-property-value vc 'rev))))
-                              (ecard-get-property-value final-vc 'rev))))
-          (ecard-sync--replace-cached-resource server-resource new-resource)
+               (final-uid (or server-uid-after-put uid)))
+          (unless (eq new-resource server-resource)
+            (ecard-sync--replace-cached-resource server-resource new-resource))
 
-          ;; PUT succeeded; now safe to mutate the buffer.  If anything
-          ;; in this block signals, the local file's SYNCED stamp will
-          ;; not advance, which is the conservative choice.
+          ;; PUT succeeded; now safe to mutate the buffer.
           (when preserve-old-id
             (org-set-property "OLD_ID" preserve-old-id))
           (when update-org-id
             (org-set-property "ID" final-uid))
-          ;; Reflect any server-side normalization back into the
-          ;; merged vCard so `ecard-sync-ecard-to-org' writes the
-          ;; canonical UID/REV the server returned.
           (when (and final-uid
                      (not (equal final-uid
                                  (ecard-get-property-value final-vc 'uid))))
             (ecard-set-property final-vc 'uid final-uid))
-          (when (and final-rev
-                     (not (equal final-rev
-                                 (ecard-get-property-value final-vc 'rev))))
-            (ecard-set-property final-vc 'rev final-rev))
           (ecard-sync-ecard-to-org final-vc)
 
           (org-back-to-heading t)
           (org-set-property "SYNCED"
                             (format-time-string "[%Y-%m-%d %a %H:%M]"))
+          ;; Both sides now hold FINAL-VC: that is what the next sync
+          ;; measures additions and deletions against.
+          (org-set-property ecard-sync-base-property
+                            (ecard-sync--format-base
+                             (ecard-sync--base-of final-vc)))
 
           (message "Synced \"%s\": %s" local-fn action))))))
 

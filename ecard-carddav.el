@@ -1146,16 +1146,32 @@ The vCard version used for serialization is determined by:
 Set server or addressbook :version to \"3.0\" for compatibility with
 servers that only support vCard 3.0 (e.g., Radicale)."
   (let* ((server (oref addressbook server))
+         (version (or (oref addressbook version)
+                      (oref server version)
+                      "4.0")))
+    (ecard-carddav-put-data
+     addressbook path-or-url
+     (if (string= version "3.0")
+         (ecard-compat-serialize ecard-obj)
+       (ecard-serialize ecard-obj))
+     version etag line-endings ecard-obj)))
+
+(defun ecard-carddav-put-data (addressbook path-or-url serialized version
+                                           &optional etag line-endings
+                                           ecard-obj)
+  "Store vCard text SERIALIZED at PATH-OR-URL in ADDRESSBOOK.
+VERSION is the vCard version of SERIALIZED, \"3.0\" or \"4.0\".
+ETAG and LINE-ENDINGS are as for `ecard-carddav-put-ecard', which
+see.  ECARD-OBJ is the ecard object that SERIALIZED stands for; it
+becomes the `ecard' of the resource that is returned.
+
+Use this to send a card whose text must reach the server as it is,
+such as one that holds lines the serializers would not reproduce."
+  (let* ((server (oref addressbook server))
          (auth (ecard-carddav--get-auth server))
          (url (if (string-prefix-p "http" path-or-url)
                   path-or-url
                 (ecard-carddav--resolve-url path-or-url (oref addressbook url))))
-         (version (or (oref addressbook version)
-                      (oref server version)
-                      "4.0"))
-         (serialized (if (string= version "3.0")
-                         (ecard-compat-serialize ecard-obj)
-                       (ecard-serialize ecard-obj)))
          ;; H-CARDDAV-10: always normalize the serializer's output
          ;; to a canonical line-ending FIRST and then convert to the
          ;; caller's preference.  The previous implementation only
@@ -1201,7 +1217,8 @@ servers that only support vCard 3.0 (e.g., Radicale)."
                :path (url-filename (url-generic-parse-url url))
                :etag new-etag
                :ecard ecard-obj
-               :ecard-data ecard-data)))
+               :ecard-data final-text
+               :line-endings (if (eq line-endings 'lf) 'lf 'crlf))))
            ((= status 412)
             (signal 'ecard-carddav-conflict-error
                     (list (if etag
