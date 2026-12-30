@@ -1845,5 +1845,27 @@ The error log and the record of synced UIDs are scratch ones too."
                "Same Name :: name-taken :: the card with UID uid-3 was not added"
                log))))))
 
+(ert-deftest ecard-sync-test-properties-are-one-aligned-line ()
+  "No property the sync writes runs over a line, and each is laid out as Org does."
+  (with-temp-buffer
+    (org-mode)
+    (insert "* A\n:PROPERTIES:\n:ID:       id-1\n:END:\n")
+    (goto-char (point-min))
+    (ecard-sync--write-family
+     'adr "ADDRESS"
+     (list (ecard-property
+            :name "ADR"
+            :value '("" "" "74 Brighton Street\nMA\nBelmont" "02478" "" "" ""))))
+    (ecard-sync--write-property "ORG" "Acme\r\n  Inc" 'org)
+    (ecard-sync--write-property "BIRTHDAY" "1961-02-01\n" 'bday)
+    (ecard-sync--set-property "OLD_ID" "old\nid")
+    (should (equal (buffer-string)
+                   (concat "* A\n:PROPERTIES:\n:ID:       id-1\n"
+                           ":ADDRESS:  ;;74 Brighton Street MA Belmont;02478;;;\n"
+                           ":ORG:      Acme Inc\n"
+                           ":BIRTHDAY: 1961-02-01\n"
+                           ":OLD_ID:   old id\n"
+                           ":END:\n")))))
+
 (provide 'ecard-sync-test)
 ;;; ecard-sync-test.el ends here

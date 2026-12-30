@@ -562,13 +562,23 @@ without a value are left out."
         (list "" "" text "" "" "" ""))
     text))
 
+(defun ecard-sync--one-line (text)
+  "Return TEXT with each line break in it, and the blanks around, as a space."
+  (string-trim (replace-regexp-in-string "[ \t]*[\r\n]+[ \t]*" " " text)))
+
+(defun ecard-sync--set-property (name value)
+  "Set Org property NAME of the entry at point to VALUE, on one line.
+Every property the sync writes goes through here.  A line break in
+VALUE becomes a space: a property drawer whose value runs over
+several lines is not a drawer to Org any more.  The line is laid out
+by `org-property-format', as Org itself writes it."
+  (org-set-property name (ecard-sync--one-line value)))
+
 (defun ecard-sync--org-text (slot value)
   "Return the Org property text for VALUE of SLOT.
 The text is one line: a line break inside a value, as in a street
-of two lines, becomes a space.  A property drawer whose value runs
-over several lines is not a drawer to Org any more."
-  (replace-regexp-in-string
-   "[ \t]*[\r\n]+[ \t]*" " "
+of two lines, becomes a space."
+  (ecard-sync--one-line
    (if (and (eq slot 'adr) (listp value))
        (mapconcat #'ecard-sync--component-string value ";")
      (ecard-sync--component-string value))))
@@ -603,7 +613,7 @@ yet goes to the first free name: NAME, NAME2, NAME3."
                                       (format "%s%d" name number))
                            number (1+ number))
                      (member property taken)))
-            (org-set-property
+            (ecard-sync--set-property
              property
              (ecard-sync--org-text slot
                                    (ecard-property-value (cdr cell))))))))))
@@ -620,7 +630,7 @@ the property already holds that value of SLOT, however it spells it."
      ((not (and current
                 (equal (ecard-sync--value-key slot current)
                        (ecard-sync--value-key slot text))))
-      (org-set-property name text)))))
+      (ecard-sync--set-property name text)))))
 
 (defun ecard-sync--entry-body ()
   "Return the text below the meta-data of the entry at point, or nil."
@@ -744,7 +754,7 @@ rewritten from the vCard's FN."
 
       ;; Update org ID if requested (when adopting server's UID)
       (when (and update-id uid)
-        (org-set-property "ID" uid))
+        (ecard-sync--set-property "ID" uid))
 
       ;; EMAIL, EMAIL2, ..., PHONE, PHONE2, ..., ADDRESS, ADDRESS2, ...
       (dolist (family ecard-sync--families)
@@ -1805,9 +1815,9 @@ and for a card that is gone `deleted', `kept' or `deferred'."
 
             ;; PUT succeeded; now safe to mutate the buffer.
             (when preserve-old-id
-              (org-set-property "OLD_ID" preserve-old-id))
+              (ecard-sync--set-property "OLD_ID" preserve-old-id))
             (when update-org-id
-              (org-set-property "ID" final-uid))
+              (ecard-sync--set-property "ID" final-uid))
             (when (and final-uid
                        (not (equal final-uid
                                    (ecard-get-property-value final-vc 'uid))))
@@ -1815,13 +1825,13 @@ and for a card that is gone `deleted', `kept' or `deferred'."
             (ecard-sync-ecard-to-org final-vc)
 
             (org-back-to-heading t)
-            (org-set-property "SYNCED"
-                              (format-time-string "[%Y-%m-%d %a %H:%M]"))
+            (ecard-sync--set-property "SYNCED"
+				      (format-time-string "[%Y-%m-%d %a %H:%M]"))
             ;; Both sides now hold FINAL-VC: that is what the next sync
             ;; measures additions and deletions against.
-            (org-set-property ecard-sync-base-property
-                              (ecard-sync--format-base
-                               (ecard-sync--base-of final-vc)))
+            (ecard-sync--set-property ecard-sync-base-property
+				      (ecard-sync--format-base
+				       (ecard-sync--base-of final-vc)))
 
             (message "Synced \"%s\": %s" local-fn action)
             (list :remote (cond ((null server-resource) 'created)
@@ -2317,12 +2327,12 @@ The entry is marked as synced, with the server's values as its record."
     (unless (bolp) (insert "\n"))
     (insert "* " fn "\n")
     (forward-line -1)
-    (org-set-property "ID" (ecard-get-property-value vc 'uid))
+    (ecard-sync--set-property "ID" (ecard-get-property-value vc 'uid))
     (ecard-sync-ecard-to-org mapped)
     (org-back-to-heading t)
-    (org-set-property "SYNCED" (format-time-string "[%Y-%m-%d %a %H:%M]"))
-    (org-set-property ecard-sync-base-property
-                      (ecard-sync--format-base (ecard-sync--base-of mapped)))))
+    (ecard-sync--set-property "SYNCED" (format-time-string "[%Y-%m-%d %a %H:%M]"))
+    (ecard-sync--set-property ecard-sync-base-property
+			      (ecard-sync--format-base (ecard-sync--base-of mapped)))))
 
 (defun ecard-sync--record-file (addressbook)
   "Return the file that records what this buffer and ADDRESSBOOK both hold.
