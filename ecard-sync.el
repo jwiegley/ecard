@@ -55,7 +55,13 @@
 ;;   EMAIL, PHONE, ADDRESS (numbered and typed forms included), ID or
 ;;   SYNCED.  The tag NOSYNC leaves a heading out on purpose.
 ;; - Every heading that is not synced gets a line in the buffer
-;;   *ecard-sync errors*: where it is, why, and what to change.
+;;   *ecard-sync errors*: where it is, why, and what to change.  Above
+;;   those lines the buffer says at length what the sync did.
+;; - The echo area gets a short line, such as
+;;     1408 entries: U-1396 N-0/1 D-0/0 C-7/10 *errors*
+;;   for the entries unchanged, new up/down, deleted up/down, and
+;;   changed here/on the server.  F-3 tells of three failures, ABORTED
+;;   of an early stop, and *errors* that the buffer has something.
 ;; - A contact deleted on one side is deleted on the other, after a
 ;;   question; see `ecard-sync-deletions'.  Deletions made here are
 ;;   known from a record in `ecard-sync-state-directory'.
@@ -2136,44 +2142,83 @@ Return the status plist that `ecard-sync-all-entries' describes."
             :deleted-here (car settled) :gone-kept (cdr settled)
             :aborted aborted))))
 
+(defun ecard-sync--not-synced (status)
+  "Return what STATUS, the outcome of a sync, counts as not synced.
+The value is a list of strings, one for each reason that applies."
+  (delq nil
+        (mapcar
+         (lambda (cell)
+           (let ((count (or (plist-get status (car cell)) 0)))
+             (and (> count 0) (format "%d %s" count (cdr cell)))))
+         '((:errors . "failed")
+           (:skipped . "not taken for contacts")
+           (:excluded . "left out on purpose")
+           (:gone-kept . "kept though the card is gone")
+           (:undeleted . "cards kept though the entry is gone")
+           (:named . "cards whose name another heading has")
+           (:cards-skipped . "cards without a UID or a name, or groups")))))
+
 (defun ecard-sync--summary (status)
-  "Return a sentence that tells STATUS, the outcome of a sync."
-  (let* ((n (lambda (key) (or (plist-get status key) 0)))
-         (left (delq nil
-                     (mapcar
-                      (lambda (cell)
-                        (and (> (funcall n (car cell)) 0)
-                             (format "%d %s" (funcall n (car cell))
-                                     (cdr cell))))
-                      '((:errors . "failed")
-                        (:skipped . "not taken for contacts")
-                        (:excluded . "left out on purpose")
-                        (:gone-kept . "kept though the card is gone")
-                        (:undeleted . "cards kept though the entry is gone")
-                        (:named . "cards whose name another heading has")
-                        (:cards-skipped . "cards without a UID or a name, or groups"))))))
+  "Return the short line that tells STATUS, the outcome of a sync.
+It reads \"1408 entries: U-1396 N-0/1 D-0/0 C-7/10\": the entries
+synced, those unchanged, the new ones up and down, the deleted ones
+up and down, and those changed here and on the server.  \"F-3\"
+follows when three entries failed, \"ABORTED\" comes first when the
+sync stopped early, and \"*errors*\" comes last when the report
+buffer tells of something that was not synced."
+  (let ((n (lambda (key) (or (plist-get status key) 0))))
     (concat
-     (pcase (plist-get status :aborted)
-       ('fatal "Sync aborted on fatal server error.  ")
-       ('budget (format "Sync aborted after %d consecutive errors.  "
-                        ecard-sync-error-budget))
-       (_ ""))
-     (format "Synced %d entries: %d unchanged; new %d up, %d down; deleted %d up, %d down; changed %d here, %d on server."
+     (if (plist-get status :aborted) "ABORTED " "")
+     (format "%d entries: U-%d N-%d/%d D-%d/%d C-%d/%d"
              (funcall n :synced) (funcall n :unchanged)
              (funcall n :created) (funcall n :pulled)
              (funcall n :deleted-there) (funcall n :deleted-here)
              (funcall n :local-changed) (funcall n :remote-changed))
-     (and left
-          (format "  Not synced: %s.  See %s"
-                  (mapconcat #'identity left ", ")
-                  ecard-sync--error-log-buffer-name)))))
+     (if (> (funcall n :errors) 0) (format " F-%d" (funcall n :errors)) "")
+     (if (ecard-sync--not-synced status) " *errors*" ""))))
+
+(defun ecard-sync--description (status)
+  "Return the lines that tell STATUS, the outcome of a sync, at length.
+They head what the sync logged: what was done, why it stopped if it
+stopped early, and how many were not synced for each reason."
+  (let ((n (lambda (key) (or (plist-get status key) 0)))
+        (left (ecard-sync--not-synced status)))
+    (concat
+     (format "Synced %d entries: %d unchanged; new %d up, %d down; deleted %d up, %d down; changed %d here, %d on server.\n"
+             (funcall n :synced) (funcall n :unchanged)
+             (funcall n :created) (funcall n :pulled)
+             (funcall n :deleted-there) (funcall n :deleted-here)
+             (funcall n :local-changed) (funcall n :remote-changed))
+     (pcase (plist-get status :aborted)
+       ('nil "")
+       ('fatal "Stopped early: fatal server error.\n")
+       ('budget (format "Stopped early: %d consecutive errors.\n"
+                        ecard-sync-error-budget))
+       (why (format "Stopped early: %s.\n" why)))
+     (if left
+         (concat "Not synced:\n"
+                 (mapconcat (lambda (line) (concat "  " line "\n")) left ""))
+       ""))))
 
 (defun ecard-sync--finish (status)
   "Tell STATUS, the outcome of a sync, and show what was logged.
-Return STATUS with the number of lines logged added as :logged."
+The echo area gets the short line.  When something was not synced,
+the description of the sync is put at the head of what it logged,
+and the log buffer is shown.  Return STATUS with the number of lines
+logged about single headings and cards added as :logged."
+  (when (ecard-sync--not-synced status)
+    (with-current-buffer (get-buffer-create ecard-sync--error-log-buffer-name)
+      (save-excursion
+        (goto-char (point-max))
+        (if (and ecard-sync--log-header (> ecard-sync--log-lines 0)
+                 (search-backward (concat ecard-sync--log-header "\n") nil t))
+            (forward-line 1)
+          (when ecard-sync--log-header
+            (insert ecard-sync--log-header "\n")))
+        (insert (ecard-sync--description status))))
+    (unless noninteractive
+      (display-buffer ecard-sync--error-log-buffer-name)))
   (message "%s" (ecard-sync--summary status))
-  (when (and (> ecard-sync--log-lines 0) (not noninteractive))
-    (display-buffer ecard-sync--error-log-buffer-name))
   (append status (list :logged ecard-sync--log-lines)))
 
 (defun ecard-sync--run-header ()

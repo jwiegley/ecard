@@ -1503,7 +1503,14 @@ The error log and the record of synced UIDs are scratch ones too."
                                  (should (= (plist-get status :logged) 3))
                                  (should-not (plist-get status :aborted))
                                  ;; A header, then one line for each heading that was not synced.
-                                 (should (= (length lines) 4))
+                                 (should (= (length lines) 9))
+                                 ;; Below the header, what was done and what was not synced.
+                                 (should (equal (nth 1 lines)
+                                                "Synced 1 entries: 0 unchanged; new 1 up, 0 down; deleted 0 up, 0 down; changed 0 here, 0 on server."))
+                                 (should (equal (seq-subseq lines 2 6)
+                                                '("Not synced:" "  1 failed" "  1 not taken for contacts"
+                                                  "  1 left out on purpose")))
+                                 (setq lines (cons (car lines) (nthcdr 6 lines)))
                                  (should (string-match-p "\\`== Sync of .*\\.org at " (nth 0 lines)))
                                  (should (string-match-p
                                           "Events (line [0-9]+) :: excluded :: left out on purpose by NOSYNC  Fix: remove NOSYNC"
@@ -1521,11 +1528,9 @@ The error log and the record of synced UIDs are scratch ones too."
                                    (forward-line (1- line))
                                    (should (looking-at-p "\\* Loose Notes")))
                                  (should (equal shown ecard-sync--error-log-buffer-name))
-                                 ;; The echo area counts each reason.
-                                 (let ((summary (ecard-sync--summary status)))
-                                   (should (string-match-p "1 failed" summary))
-                                   (should (string-match-p "1 not taken for contacts" summary))
-                                   (should (string-match-p "1 left out on purpose" summary)))))))
+                                 ;; The echo area has the short line.
+                                 (should (equal (ecard-sync--summary status)
+                                                "1 entries: U-0 N-1/0 D-0/0 C-0/0 F-1 *errors*"))))))
 
 (ert-deftest ecard-sync-test-clean-sync-logs-and-shows-nothing ()
   "A sync that leaves nothing out writes no line and shows no buffer."
@@ -1541,8 +1546,61 @@ The error log and the record of synced UIDs are scratch ones too."
                                  (should (= (plist-get status :logged) 0))
                                  (should-not shown)
                                  (should (string-empty-p (ecard-sync-test--log)))
-                                 (should-not (string-match-p "Not synced"
-                                                             (ecard-sync--summary status)))))))
+                                 (should (equal (ecard-sync--summary status)
+                                                "0 entries: U-0 N-0/1 D-0/0 C-0/0"))))))
+
+(ert-deftest ecard-sync-test-short-line-forms ()
+  "The short line names failures, an early stop and the report only if any."
+  (let ((status '(:synced 1408 :unchanged 1396 :created 0 :pulled 1
+                          :deleted-there 0 :deleted-here 0
+                          :local-changed 7 :remote-changed 10
+                          :errors 0 :skipped 0 :excluded 0)))
+    (should (equal (ecard-sync--summary status)
+                   "1408 entries: U-1396 N-0/1 D-0/0 C-7/10"))
+    (should (equal (ecard-sync--summary
+                    (append '(:excluded 1 :named 3 :cards-skipped 11) status))
+                   "1408 entries: U-1396 N-0/1 D-0/0 C-7/10 *errors*"))
+    (should (equal (ecard-sync--summary (append '(:errors 3) status))
+                   "1408 entries: U-1396 N-0/1 D-0/0 C-7/10 F-3 *errors*"))
+    (should (equal (ecard-sync--summary
+                    (append '(:errors 3 :aborted fatal) status))
+                   "ABORTED 1408 entries: U-1396 N-0/1 D-0/0 C-7/10 F-3 *errors*"))
+    (should (equal (ecard-sync--description
+                    (append '(:excluded 1 :named 3 :cards-skipped 11) status))
+                   (concat "Synced 1408 entries: 1396 unchanged; new 0 up, 1 down;"
+                           " deleted 0 up, 0 down; changed 7 here, 10 on server.\n"
+                           "Not synced:\n"
+                           "  1 left out on purpose\n"
+                           "  3 cards whose name another heading has\n"
+                           "  11 cards without a UID or a name, or groups\n")))))
+
+(ert-deftest ecard-sync-test-aborted-sync-says-so ()
+  "A sync that a fatal server error stops says ABORTED, and why in the report."
+  (ecard-sync-test--with-mock nil
+                              (ecard-sync-test--with-file
+                               (concat "* Jane Doe\n:PROPERTIES:\n:ID: uid-1\n:END:\n"
+                                       "* John Roe\n:PROPERTIES:\n:ID: uid-2\n:END:\n")
+                               (let* ((said nil)
+                                      (status
+                                       (cl-letf (((symbol-function 'ecard-sync--do-entry)
+                                                  (lambda ()
+                                                    (signal 'ecard-carddav-http-error
+                                                            (list "Forbidden" 403 "https://x/"))))
+                                                 ((symbol-function 'message)
+                                                  (lambda (format-string &rest args)
+                                                    (setq said (apply #'format format-string args)))))
+                                         (ecard-sync-buffer)))
+                                      (lines (split-string (ecard-sync-test--log) "\n" t)))
+                                 (should (eq (plist-get status :aborted) 'fatal))
+                                 (should (equal said "ABORTED 0 entries: U-0 N-0/0 D-0/0 C-0/0 F-1 *errors*"))
+                                 (should (string-prefix-p "== Sync of " (nth 0 lines)))
+                                 (should (string-prefix-p "Synced 0 entries: " (nth 1 lines)))
+                                 (should (equal (seq-subseq lines 2 5)
+                                                '("Stopped early: fatal server error."
+                                                  "Not synced:" "  1 failed")))
+                                 (should (string-match-p "Jane Doe (line 1) :: ecard-carddav-http-error"
+                                                         (nth 5 lines)))
+                                 (should (= (length lines) 6))))))
 
 (ert-deftest ecard-sync-test-error-fix-names-the-remedy ()
   "The fix that goes with an error depends on what failed."
@@ -1596,9 +1654,7 @@ The error log and the record of synced UIDs are scratch ones too."
                              :excluded :logged))
        (should (= (plist-get status key) 0)))
      (should (equal (ecard-sync--summary status)
-                    (concat "Synced 6 entries: 6 unchanged; new 0 up, 0 down;"
-                            " deleted 0 up, 0 down;"
-                            " changed 0 here, 0 on server."))))))
+                    "6 entries: U-6 N-0/0 D-0/0 C-0/0")))))
 
 (ert-deftest ecard-sync-test-sync-counts-each-kind-of-change ()
   "New, deleted and changed contacts are counted, each in its direction."
@@ -1636,9 +1692,7 @@ The error log and the record of synced UIDs are scratch ones too."
        (should (= (plist-get status :deleted-here) 1))
        (should (= (plist-get status :deleted-there) 1))
        (should (equal (ecard-sync--summary status)
-                      (concat "Synced 5 entries: 2 unchanged; new 1 up, 1 down;"
-                              " deleted 1 up, 1 down;"
-                              " changed 2 here, 1 on server."))))
+                      "5 entries: U-2 N-1/1 D-1/1 C-2/1")))
      ;; Both sides hold the same six contacts now.
      (should (= (ecard-sync-test--stored-count mock) 6))
      (should (= (how-many "^\\* " (point-min) (point-max)) 6))
@@ -1681,10 +1735,11 @@ The error log and the record of synced UIDs are scratch ones too."
          (should (string-match-p
                   "Cy Young :: entry-gone :: its entry is gone from this buffer; the card was kept  Fix: delete the card on the server, or run `ecard-sync-pull-new'"
                   log))
-         (should (string-match-p "1 kept though the card is gone"
-                                 (ecard-sync--summary status)))
-         (should (string-match-p "1 cards kept though the entry is gone"
-                                 (ecard-sync--summary status)))))
+         (should (string-match-p
+                  "^Not synced:\n  1 kept though the card is gone\n  1 cards kept though the entry is gone\n"
+                  log))
+         (should (equal (ecard-sync--summary status)
+                        "4 entries: U-4 N-0/0 D-0/0 C-0/0 *errors*"))))
      (should (= (ecard-sync-test--stored-count mock) 5))
      (should (= (how-many "^\\* " (point-min) (point-max)) 5)))))
 
