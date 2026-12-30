@@ -12,6 +12,7 @@
 ;;; Code:
 
 (require 'ert)
+(require 'ert-x)
 (require 'ecard)
 (require 'ecard-sync)
 (require 'ecard-compat)
@@ -1163,6 +1164,130 @@ The lines of its group go with it; the other lines stay."
               (should (string-match-p "ggriffin@usbnc.org" text))
               (should-not (string-match-p "rbc4ccountant" text)))))
       (ecard-carddav-mock-uninstall))))
+
+;;; Pulling contacts that only the server has
+
+(defmacro ecard-sync-test--with-mock (cards &rest body)
+  "Run BODY against a mock server that holds CARDS, a list of ecards."
+  (declare (indent 1))
+  `(let ((mock (ecard-carddav-mock-server-create
+                :base-url "https://test.example.com"))
+         (ecard-sync--addressbook-cache nil)
+         (ecard-sync--resource-cache nil)
+         (ecard-sync-addressbook-name nil))
+     (ecard-carddav-mock-add-addressbook
+      mock "/addressbooks/user/contacts/" "Test Contacts" "Test")
+     (dolist (card ,cards)
+       (ecard-carddav-mock-put-ecard
+        mock (format "/addressbooks/user/contacts/%s.vcf"
+                     (ecard-get-property-value card 'uid))
+        card))
+     (ecard-carddav-mock-install mock)
+     (unwind-protect
+         (let ((ecard-sync-server
+                (ecard-carddav-server-create
+                 :url "https://test.example.com"
+                 :auth (ecard-carddav-auth-basic-create
+                        :username "user" :password "pass"))))
+           ,@body)
+       (ecard-carddav-mock-uninstall))))
+
+(defun ecard-sync-test--card (fn uid &rest emails)
+  "Return an ecard named FN with UID and EMAILS."
+  (let ((card (ecard-create :fn fn :uid uid :rev "20261229T204012Z"
+                            :n (ecard-sync--split-name fn))))
+    (dolist (email emails)
+      (ecard-add-property card 'email email))
+    card))
+
+(defun ecard-sync-test--stored-count (mock)
+  "Return the number of cards that MOCK holds."
+  (hash-table-count
+   (oref (gethash "/addressbooks/user/contacts/" (oref mock addressbooks))
+         resources)))
+
+(ert-deftest ecard-sync-test-pull-new-adds-only-missing ()
+  "A pull adds the server's unknown contacts, once, and sends nothing."
+  (ecard-sync-test--with-mock
+   (list (ecard-sync-test--card "Gabe Griffen" "uid-1" "g@example.com")
+         (ecard-sync-test--card "Ada Lovelace" "uid-2"
+                                "ada@example.com" "ada2@example.com")
+         (ecard-sync-test--card "Same Name" "uid-3" "s@example.com"))
+   (with-temp-buffer
+     (org-mode)
+     (insert "* Gabe Griffen\n:PROPERTIES:\n:ID: uid-1\n"
+             ":EMAIL: local@example.com\n:END:\n"
+             "* Same Name\n:PROPERTIES:\n:ID: other-id\n:END:\n")
+     (let ((before (buffer-string)))
+       (should (= (ecard-sync-pull-new) 1))
+       ;; What was there is untouched, and comes first.
+       (should (string-prefix-p before (buffer-string)))
+       (goto-char (point-min))
+       (should (re-search-forward "^\\* Ada Lovelace$" nil t))
+       (should (equal (org-entry-get (point) "ID") "uid-2"))
+       (should (equal (org-entry-get (point) "EMAIL") "ada@example.com"))
+       (should (equal (org-entry-get (point) "EMAIL2") "ada2@example.com"))
+       (should (org-entry-get (point) "SYNCED"))
+       (should (org-entry-get (point) ecard-sync-base-property))
+       ;; The card of an unlinked namesake is not added.
+       (should (= (how-many "^\\* Same Name$" (point-min) (point-max)) 1))
+       ;; A second pull finds nothing new.
+       (let ((after (buffer-string)))
+         (should (= (ecard-sync-pull-new) 0))
+         (should (equal after (buffer-string))))
+       (should (= (ecard-sync-test--stored-count mock) 3))))))
+
+(ert-deftest ecard-sync-test-pull-new-skips-groups ()
+  "A group card does not become a contact."
+  (let ((group (ecard-sync-test--card "Friends" "uid-g")))
+    (ecard-set-property group 'kind "group")
+    (ecard-sync-test--with-mock (list group)
+                                (with-temp-buffer
+                                  (org-mode)
+                                  (should (= (ecard-sync-pull-new) 0))
+                                  (should (string-empty-p (buffer-string)))))))
+
+(ert-deftest ecard-sync-test-pulled-entry-syncs-quietly ()
+  "Syncing an entry that was just pulled sends nothing."
+  (ecard-sync-test--with-mock
+   (list (ecard-sync-test--card "Ada Lovelace" "uid-2" "ada@example.com"))
+   (with-temp-buffer
+     (org-mode)
+     (ecard-sync-pull-new)
+     (goto-char (point-min))
+     (let (sent)
+       (cl-letf* ((put (symbol-function 'ecard-carddav-put-data))
+                  ((symbol-function 'ecard-carddav-put-data)
+                   (lambda (&rest args) (setq sent t) (apply put args))))
+         (ecard-sync-entry))
+       (should-not sent)))))
+
+(ert-deftest ecard-sync-test-buffer-goes-both-ways ()
+  "`ecard-sync-buffer' creates the missing cards and adds the missing entries."
+  (ecard-sync-test--with-mock
+   (list (ecard-sync-test--card "Ada Lovelace" "uid-2" "ada@example.com"))
+   ;; `ecard-sync-all-entries' walks a buffer that visits a file.
+   (ert-with-temp-file file
+                       :suffix ".org"
+                       :text "* Local Only\n:PROPERTIES:\n:ID: uid-9\n:EMAIL: lo@example.com\n:END:\n"
+                       (set-buffer (find-file-noselect file))
+                       (let ((status (ecard-sync-buffer)))
+                         (should (= (plist-get status :synced) 1))
+                         (should-not (plist-get status :aborted)))
+                       (should (= (ecard-sync-test--stored-count mock) 2))
+                       (should (= (how-many "^\\* " (point-min) (point-max)) 2))
+                       (goto-char (point-min))
+                       (should (re-search-forward "^\\* Ada Lovelace$" nil t))
+                       ;; Again: nothing more in either direction.
+                       (let ((after (buffer-string)))
+                         (ecard-sync-buffer)
+                         (should (= (ecard-sync-test--stored-count mock) 2))
+                         (should (= (how-many "^\\* " (point-min) (point-max)) 2))
+                         (should (equal (replace-regexp-in-string ":SYNCED:.*" "" after)
+                                        (replace-regexp-in-string ":SYNCED:.*" ""
+                                                                  (buffer-string)))))
+                       (set-buffer-modified-p nil)
+                       (kill-buffer))))
 
 (provide 'ecard-sync-test)
 ;;; ecard-sync-test.el ends here
