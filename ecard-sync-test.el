@@ -1249,6 +1249,20 @@ The lines of its group go with it; the other lines stay."
                                   (should (= (ecard-sync-pull-new) 0))
                                   (should (string-empty-p (buffer-string)))))))
 
+(ert-deftest ecard-sync-test-groups-are-no-part-of-the-sync ()
+  "A group on the server is neither counted nor reported."
+  (let ((group (ecard-sync-test--card "Friends" "uid-g")))
+    (ecard-set-property group 'kind "group")
+    (ecard-sync-test--with-mock (list group)
+                                (with-temp-buffer
+                                  (org-mode)
+                                  (let ((result (ecard-sync--pull-new)))
+                                    (should (= (nth 0 result) 0))
+                                    (should (= (nth 2 result) 0)))
+                                  (should (equal (ecard-sync--summary
+                                                  '(:synced 0 :cards-skipped 0))
+                                                 "0 entries: U-0 N-0/0 D-0/0 C-0/0"))))))
+
 (ert-deftest ecard-sync-test-pulled-entry-syncs-quietly ()
   "Syncing an entry that was just pulled sends nothing."
   (ecard-sync-test--with-mock
@@ -1573,7 +1587,7 @@ The error log and the record of synced UIDs are scratch ones too."
                            " deleted 0 up, 0 down; changed 7 here, 10 on server.\n"
                            "Not synced:\n"
                            "  3 cards whose name another heading has\n"
-                           "  11 cards without a UID or a name, or groups\n")))))
+                           "  11 cards without a UID or a name\n")))))
 
 (ert-deftest ecard-sync-test-aborted-sync-says-so ()
   "A sync that a fatal server error stops says ABORTED, and why in the report."

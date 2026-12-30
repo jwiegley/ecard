@@ -2159,7 +2159,8 @@ Return the status plist that `ecard-sync-all-entries' describes."
 (defun ecard-sync--not-synced (status)
   "Return what STATUS, the outcome of a sync, counts as not synced.
 The value is a list of strings, one for each reason that applies.
-The headings left out by `ecard-sync-exclude-tag' are not among them."
+The headings left out by `ecard-sync-exclude-tag' are not among them,
+and neither are the groups on the server."
   (delq nil
         (mapcar
          (lambda (cell)
@@ -2170,7 +2171,7 @@ The headings left out by `ecard-sync-exclude-tag' are not among them."
            (:gone-kept . "kept though the card is gone")
            (:undeleted . "cards kept though the entry is gone")
            (:named . "cards whose name another heading has")
-           (:cards-skipped . "cards without a UID or a name, or groups")))))
+           (:cards-skipped . "cards without a UID or a name")))))
 
 (defun ecard-sync--summary (status)
   "Return the short line that tells STATUS, the outcome of a sync.
@@ -2424,8 +2425,8 @@ instead of being added again.
 
 Return a list (ADDED NAMED SKIPPED DELETED KEPT): the entries added,
 the cards left out because a heading of that name exists without the
-card's UID, the cards left out as groups or for want of a UID or a
-name, the cards deleted, and the UIDs of the cards that were kept
+card's UID, the cards left out for want of a UID or a name (groups
+are not counted), the cards deleted, and the UIDs of the cards that were kept
 though their entry is gone.  Uses the resources that are cached, if
 any."
   (let* ((addressbook (ecard-sync--get-addressbook))
@@ -2441,8 +2442,9 @@ any."
                  (uid (and vc (ecard-get-property-value vc 'uid)))
                  (fn (and vc (ecard-get-property-value vc 'fn))))
             (cond
-             ((and vc (ecard-sync--group-card-p vc (oref resource ecard-data)))
-              (setq skipped (1+ skipped)))
+             ;; A group is no contact: it is no part of the sync, and
+             ;; is neither counted nor reported.
+             ((and vc (ecard-sync--group-card-p vc (oref resource ecard-data))))
              ((or (null vc)
                   (not (stringp uid)) (string-blank-p uid)
                   (not (stringp fn)) (string-blank-p fn))
@@ -2484,7 +2486,7 @@ any."
                 (length (nth 1 result))
                 (mapconcat #'identity (nth 1 result) ", ")))
    (and (> (nth 2 result) 0)
-        (format "; %d skipped (group, or no UID or name)" (nth 2 result)))))
+        (format "; %d skipped (no UID or name)" (nth 2 result)))))
 
 ;;;###autoload
 (defun ecard-sync-pull-new ()
@@ -2492,8 +2494,9 @@ any."
 A card is taken to be here already when a heading has its UID as
 :ID:.  A card whose name is that of a heading with another :ID: is
 not added but named in the message: run `ecard-sync-entry' on that
-heading to link the two.  Groups, and cards without a UID or a name,
-are skipped.
+heading to link the two.  Cards without a UID or a name are skipped
+and reported.  Groups are no contacts: they are left out without a
+word.
 
 New entries go to the end of the buffer, at the top level, marked as
 synced.  Nothing is sent to the server, and no existing entry is
