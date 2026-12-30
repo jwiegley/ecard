@@ -1580,6 +1580,8 @@ cost per heading."
   (when (save-excursion (org-back-to-heading t) (ecard-sync--excluded-p))
     (user-error "This entry is excluded from the sync by %s"
                 ecard-sync-exclude-tag))
+  (when (ecard-sync--second-drawer-p)
+    (user-error "This entry has two property drawers in a row; merge them first"))
   (ecard-sync--with-url-fix
    (ecard-sync--do-entry)))
 
@@ -1902,16 +1904,36 @@ the buffer and uploads each as a vCard (H-SYNC-5)."
         (cl-some #'ecard-sync--has-property-p
                  ecard-sync-entry-properties)))))
 
+(defun ecard-sync--second-drawer-p ()
+  "Return non-nil when the entry at point has two property drawers in a row.
+Org reads only the first, so whatever the second holds, often the
+:ID: and the addresses, is not seen, and a sync would write the
+server's values into the first a second time."
+  (save-excursion
+    (org-back-to-heading t)
+    (let ((block (org-get-property-block)))
+      (and block
+           (progn
+             (goto-char (cdr block))
+             (forward-line 1)
+             (let ((case-fold-search t))
+               (looking-at-p "[ \t]*:PROPERTIES:[ \t]*$")))))))
+
 (defun ecard-sync--skip-reason ()
   "Return nil when the heading at point is to be synced.
 Otherwise return a list (KIND REASON FIX): KIND is `excluded' for a
-heading left out on purpose and `not-contact' for one that is not
-taken for a contact, REASON says why, and FIX what to change."
+heading left out on purpose, `second-drawer' for one that cannot be
+read rightly, and `not-contact' for one that is not taken for a
+contact; REASON says why, and FIX what to change."
   (cond
    ((ecard-sync--excluded-p)
     (list 'excluded
           (format "left out on purpose by %s" ecard-sync-exclude-tag)
           (format "remove %s from it to sync it" ecard-sync-exclude-tag)))
+   ((ecard-sync--second-drawer-p)
+    (list 'second-drawer
+          "it has two property drawers in a row, and Org reads only the first"
+          "move the properties of the second drawer into the first, and delete the second"))
    ((ecard-sync--entry-is-contact-p) nil)
    (t
     (list 'not-contact
@@ -2064,9 +2086,10 @@ Return the status plist that `ecard-sync-all-entries' describes."
                    (skip (ecard-sync--skip-reason)))
                (if skip
                    (progn
-                     (if (eq (car skip) 'excluded)
-                         (setq excluded (1+ excluded))
-                       (setq skipped (1+ skipped)))
+                     (pcase (car skip)
+                       ('excluded (setq excluded (1+ excluded)))
+                       ('second-drawer (setq errors (1+ errors)))
+                       (_ (setq skipped (1+ skipped))))
                      (ecard-sync--log heading line (nth 0 skip)
                                       (nth 1 skip) (nth 2 skip)))
                  (condition-case err

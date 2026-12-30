@@ -1415,6 +1415,31 @@ The error log and the record of synced UIDs are scratch ones too."
       (let ((ecard-sync-exclude-tag nil))
         (should-not (ecard-sync--skip-reason))))))
 
+(ert-deftest ecard-sync-test-second-drawer-is-refused-and-reported ()
+  "An entry with two property drawers in a row is not synced, and says why."
+  (ecard-sync-test--with-mock nil
+                              (ecard-sync-test--with-file
+                               (concat "* Two Drawers\n:PROPERTIES:\n:SYNCED: [2026-12-20 Sun 15:10]\n:END:\n"
+                                       ":PROPERTIES:\n:ID: uid-1\n:EMAIL: t@example.com\n:END:\n"
+                                       "* Jane Doe\n:PROPERTIES:\n:ID: uid-2\n:END:\nSome text.\n")
+                               (let ((before (buffer-string)))
+                                 (goto-char (point-min))
+                                 (should (ecard-sync--second-drawer-p))
+                                 (should-error (ecard-sync-entry) :type 'user-error)
+                                 (ecard-sync-test--goto "Jane Doe")
+                                 (should-not (ecard-sync--second-drawer-p))
+                                 (let ((status (ecard-sync-all-entries)))
+                                   (should (= (plist-get status :synced) 1))
+                                   (should (= (plist-get status :errors) 1))
+                                   (should-not (plist-get status :aborted)))
+                                 (should (string-match-p
+                                          "Two Drawers (line 1) :: second-drawer :: it has two property drawers in a row, and Org reads only the first  Fix: move the properties"
+                                          (ecard-sync-test--log)))
+                                 ;; The entry itself is as it was, and nothing of it was sent.
+                                 (should (string-prefix-p (substring before 0 (string-match "^\\* Jane" before))
+                                                          (buffer-string)))
+                                 (should (= (ecard-sync-test--stored-count mock) 1))))))
+
 (ert-deftest ecard-sync-test-predicate-still-replaces-the-rule ()
   "A predicate decides alone, and the reason given names it."
   (with-temp-buffer
