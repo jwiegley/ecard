@@ -48,6 +48,18 @@
 ;; - The server's card is edited line by line, never rewritten, so
 ;;   whatever the sync does not map stays as the server has it.
 ;;
+;; Whole buffers:
+;; - `ecard-sync-all-entries' syncs every contact of the buffer, and
+;;   `ecard-sync-buffer' then adds the contacts only the server has.
+;; - A heading is a contact when it has the tag CONTACT or a value for
+;;   EMAIL, PHONE, ADDRESS (numbered and typed forms included), ID or
+;;   SYNCED.  The tag NOSYNC leaves a heading out on purpose.
+;; - Every heading that is not synced gets a line in the buffer
+;;   *ecard-sync errors*: where it is, why, and what to change.
+;; - A contact deleted on one side is deleted on the other, after a
+;;   question; see `ecard-sync-deletions'.  Deletions made here are
+;;   known from a record in `ecard-sync-state-directory'.
+;;
 ;; ID Synchronization:
 ;; - The org :ID property is used directly as the vCard UID
 ;; - If a vCard already exists on the server (found by FN search),
@@ -1433,6 +1445,112 @@ against pre-PUT data, costing idempotency."
                           entry))
                       ecard-sync--resource-cache))))))
 
+;;; Exclusion and deletion
+
+(defcustom ecard-sync-exclude-tag "NOSYNC"
+  "Tag, or property, that keeps a heading out of the sync on purpose.
+A heading with this tag, or with a property of this name that has a
+value, is never sent to the server.  `ecard-sync-all-entries' reports
+it as excluded, apart from the headings it could not sync.  Nil
+turns the exclusion off."
+  :type '(choice (const :tag "No exclusion" nil)
+                 (string :tag "Tag or property name"))
+  :group 'ecard-sync)
+
+(defcustom ecard-sync-deletions 'ask
+  "What to do when a synced contact was deleted on one side.
+A contact counts as deleted on the server when its entry carries
+`ecard-sync-base-property' and no card has its UID or its name.  It
+counts as deleted here when `ecard-sync-buffer' recorded it at an
+earlier sync and no heading has its UID any more.
+
+`ask' asks before each deletion is carried over, t carries it over
+without asking, and nil only reports it."
+  :type '(choice (const :tag "Ask" ask)
+                 (const :tag "Delete without asking" t)
+                 (const :tag "Report only" nil))
+  :group 'ecard-sync)
+
+(defcustom ecard-sync-deletion-limit 10
+  "Most deletions that one sync carries over, in each direction.
+With more than this many, none is carried over and each is reported:
+so many at once more likely mean a wrong address book or a server
+that did not list its cards than contacts deleted by hand."
+  :type 'integer
+  :group 'ecard-sync)
+
+(defcustom ecard-sync-state-directory
+  (locate-user-emacs-file "ecard-sync/")
+  "Directory of the records that `ecard-sync-buffer' keeps.
+A record lists the UIDs that a file and an address book both held at
+the last sync.  A card whose UID is listed and that no heading has
+any more was deleted here.  Nil keeps no record, and then such a
+card is pulled in again as a new contact."
+  :type '(choice (const :tag "Keep no record" nil) directory)
+  :group 'ecard-sync)
+
+(defvar ecard-sync--gone-function nil
+  "Function that takes over when the card of the entry at point is gone.
+Called with the entry's name, with point on its heading.
+`ecard-sync-all-entries' binds it to settle such entries after its
+walk.  When nil, `ecard-sync--card-gone' asks at once.")
+
+(defun ecard-sync--excluded-p ()
+  "Return non-nil when the heading at point is excluded on purpose.
+See `ecard-sync-exclude-tag'."
+  (and ecard-sync-exclude-tag
+       (or (member ecard-sync-exclude-tag (org-get-tags nil t))
+           (let ((value (org-entry-get nil ecard-sync-exclude-tag)))
+             (and value (not (string-blank-p value)))))))
+
+(defun ecard-sync--confirm-deletion (prompt)
+  "Return non-nil when the deletion that PROMPT describes may be made.
+See `ecard-sync-deletions'."
+  (pcase ecard-sync-deletions
+    ('nil nil)
+    ('ask (yes-or-no-p prompt))
+    (_ t)))
+
+(defun ecard-sync--delete-entry ()
+  "Delete the entry at point, with everything below its heading."
+  (org-back-to-heading t)
+  (delete-region (point) (save-excursion (org-end-of-subtree t t) (point))))
+
+(defun ecard-sync--entry-signature ()
+  "Return the text of the entry at point, without what every sync rewrites.
+Two signatures of an entry differ when the sync changed the entry."
+  (save-excursion
+    (org-back-to-heading t)
+    (let ((text (buffer-substring-no-properties
+                 (point) (org-entry-end-position)))
+          (case-fold-search t))
+      (replace-regexp-in-string
+       "[ \t]+" " "
+       (replace-regexp-in-string
+        (format "^[ \t]*:\\(?:SYNCED\\|%s\\):.*\n?"
+                (regexp-quote ecard-sync-base-property))
+        "" text)))))
+
+(defun ecard-sync--card-gone (fn)
+  "Settle the entry at point, named FN, whose card is gone from the server.
+Return what `ecard-sync--do-entry' returns for it."
+  (cond
+   (ecard-sync--gone-function
+    (org-back-to-heading t)
+    (funcall ecard-sync--gone-function fn)
+    (list :remote 'gone :local 'deferred))
+   ((ecard-sync--confirm-deletion
+     (format "The card of \"%s\" is gone from the server.  Delete this entry? "
+             fn))
+    (ecard-sync--delete-entry)
+    (message "Deleted \"%s\": its card is gone from the server" fn)
+    (list :remote 'gone :local 'deleted))
+   (t
+    (message "Kept \"%s\", whose card is gone from the server; %s"
+             fn (format "remove its :%s: property to send it up again"
+                        ecard-sync-base-property))
+    (list :remote 'gone :local 'kept))))
+
 ;;; Sync command
 
 ;;;###autoload
@@ -1459,6 +1577,9 @@ cost per heading."
   (interactive)
   (unless (derived-mode-p 'org-mode)
     (user-error "Not in org-mode buffer"))
+  (when (save-excursion (org-back-to-heading t) (ecard-sync--excluded-p))
+    (user-error "This entry is excluded from the sync by %s"
+                ecard-sync-exclude-tag))
   (ecard-sync--with-url-fix
    (ecard-sync--do-entry)))
 
@@ -1505,10 +1626,18 @@ property, called `ecard-sync-ecard-to-org', and stamped `:SYNCED:'
 the headline marked as if the sync had succeeded, and the next sync
 compared a stale local REV against a newer-looking SYNCED stamp,
 flipped to `prefer-local', and re-overwrote the server with the
-local stub.  Failures now leave the org buffer untouched."
+local stub.  Failures now leave the org buffer untouched.
+
+Return a plist (:remote R :local L).  R is `created' when a card was
+made, `changed' when the server's card was changed, `gone' when the
+card of a synced entry is no longer there, and nil when the server
+was left as it is.  L is `changed' when the sync changed the entry,
+and for a card that is gone `deleted', `kept' or `deferred'."
   (save-excursion
     (org-back-to-heading t)
-    (let* ((addressbook (ecard-sync--get-addressbook))
+    (let* ((before (ecard-sync--entry-signature))
+           (gone nil)
+           (addressbook (ecard-sync--get-addressbook))
            (local-vc (ecard-sync-org-to-ecard))
            (local-fn (ecard-get-property-value local-vc 'fn))
            (org-id (org-entry-get (point) "ID"))
@@ -1555,7 +1684,12 @@ local stub.  Failures now leave the org buffer untouched."
                       ;; be a homonym.
                       (setq action
                             "user declined UID rewrite, creating new vCard with org :ID:")))
-                (setq action "created on server with org ID"))))))
+                ;; An entry that was synced before, and whose card is
+                ;; no longer there: the contact was deleted on the
+                ;; server.  Sending it up again would undo that.
+                (if (org-entry-get (point) ecard-sync-base-property)
+                    (setq gone t)
+                  (setq action "created on server with org ID")))))))
 
        ;; Case 2: No org ID - search by FN or generate new
        (t
@@ -1575,104 +1709,111 @@ local stub.  Failures now leave the org buffer untouched."
       ;; Merge against the server's own text where there is one, so
       ;; that the values compared are the ones `ecard-sync--render'
       ;; will find in its lines.
-      (let* ((server-text (and server-resource
-                               (oref server-resource ecard-data)))
-             (server-text (and server-text
-                               (not (string-blank-p server-text))
-                               server-text))
-             (server-mapped (if server-text
-                                (ecard-sync--text-ecard server-text)
-                              server-vc))
-             (base (ecard-sync--parse-base
-                    (org-entry-get (point) ecard-sync-base-property)))
-             (server-rev (when server-mapped
-                           (ecard-get-property-value server-mapped 'rev)))
-             (ecard-sync-prefer-local
-              (ecard-sync--determine-prefer-local synced-string server-rev))
-             (final-vc (if server-mapped
-                           (ecard-sync--merge-ecards local-vc server-mapped base)
-                         local-vc))
-             (rendered nil))
+      (if gone
+          (ecard-sync--card-gone local-fn)
+        (let* ((server-text (and server-resource
+                                 (oref server-resource ecard-data)))
+               (server-text (and server-text
+                                 (not (string-blank-p server-text))
+                                 server-text))
+               (server-mapped (if server-text
+                                  (ecard-sync--text-ecard server-text)
+                                server-vc))
+               (base (ecard-sync--parse-base
+                      (org-entry-get (point) ecard-sync-base-property)))
+               (server-rev (when server-mapped
+                             (ecard-get-property-value server-mapped 'rev)))
+               (ecard-sync-prefer-local
+                (ecard-sync--determine-prefer-local synced-string server-rev))
+               (final-vc (if server-mapped
+                             (ecard-sync--merge-ecards local-vc server-mapped base)
+                           local-vc))
+               (rendered nil))
 
-        ;; Ensure UID is set
-        (ecard-set-property final-vc 'uid uid)
+          ;; Ensure UID is set
+          (ecard-set-property final-vc 'uid uid)
 
-        ;; H-SYNC-2: stamp a fresh REV only when the merge changes what
-        ;; the server holds.  A brand-new contact (no `server-vc') has
-        ;; nothing to compare against and still needs a REV.
-        (cond
-         (server-text
-          (setq rendered (ecard-sync--render server-text final-vc))
-          (when (cdr rendered)
+          ;; H-SYNC-2: stamp a fresh REV only when the merge changes what
+          ;; the server holds.  A brand-new contact (no `server-vc') has
+          ;; nothing to compare against and still needs a REV.
+          (cond
+           (server-text
+            (setq rendered (ecard-sync--render server-text final-vc))
+            (when (cdr rendered)
+              (ecard-set-property
+               final-vc 'rev (format-time-string "%Y%m%dT%H%M%SZ" nil t))
+              (setq rendered (ecard-sync--render server-text final-vc))))
+           (server-vc
+            (ecard-sync--stamp-rev-if-changed final-vc server-vc))
+           ((not (ecard-get-property-value final-vc 'rev))
             (ecard-set-property
-             final-vc 'rev (format-time-string "%Y%m%dT%H%M%SZ" nil t))
-            (setq rendered (ecard-sync--render server-text final-vc))))
-         (server-vc
-          (ecard-sync--stamp-rev-if-changed final-vc server-vc))
-         ((not (ecard-get-property-value final-vc 'rev))
-          (ecard-set-property
-           final-vc 'rev (format-time-string "%Y%m%dT%H%M%SZ" nil t))))
+             final-vc 'rev (format-time-string "%Y%m%dT%H%M%SZ" nil t))))
 
-        ;; H-SYNC-8: PUT BEFORE any buffer mutation.  The `let*' binding
-        ;; is intentionally sequential so a failure of the PUT raises
-        ;; before we touch a single org property.
-        (let* ((path (if server-resource
-                         (oref server-resource url)
-                       (concat (url-hexify-string uid) ".vcf")))
-               (le (if server-resource
-                       (oref server-resource line-endings)
-                     'crlf))
-               (etag (and server-resource (oref server-resource etag)))
-               (new-resource
-                (cond
-                 ;; The server already holds the merged values.
-                 ((and rendered (not (cdr rendered)))
-                  server-resource)
-                 (rendered
-                  (let ((text (car rendered)))
-                    (ecard-carddav-put-data
-                     addressbook path text
-                     (if (string-match-p "^VERSION:[ \t]*4" text) "4.0" "3.0")
-                     etag le
-                     ;; The cache wants what the server now holds; if the
-                     ;; card does not parse, the merged values stand in.
-                     (condition-case nil
-                         (ecard-compat-parse text)
-                       (error final-vc)))))
-                 (t
-                  (ecard-carddav-put-ecard addressbook path final-vc etag le))))
-               (server-uid-after-put
-                (and (ecard-carddav-resource-p new-resource)
-                     (let ((vc (oref new-resource ecard)))
-                       (and vc (ecard-get-property-value vc 'uid)))))
-               ;; If the server normalized the UID on PUT, the org entry
-               ;; must adopt that form; otherwise the next sync's
-               ;; UID-based lookup would miss.
-               (final-uid (or server-uid-after-put uid)))
-          (unless (eq new-resource server-resource)
-            (ecard-sync--replace-cached-resource server-resource new-resource))
+          ;; H-SYNC-8: PUT BEFORE any buffer mutation.  The `let*' binding
+          ;; is intentionally sequential so a failure of the PUT raises
+          ;; before we touch a single org property.
+          (let* ((path (if server-resource
+                           (oref server-resource url)
+                         (concat (url-hexify-string uid) ".vcf")))
+                 (le (if server-resource
+                         (oref server-resource line-endings)
+                       'crlf))
+                 (etag (and server-resource (oref server-resource etag)))
+                 (new-resource
+                  (cond
+                   ;; The server already holds the merged values.
+                   ((and rendered (not (cdr rendered)))
+                    server-resource)
+                   (rendered
+                    (let ((text (car rendered)))
+                      (ecard-carddav-put-data
+                       addressbook path text
+                       (if (string-match-p "^VERSION:[ \t]*4" text) "4.0" "3.0")
+                       etag le
+                       ;; The cache wants what the server now holds; if the
+                       ;; card does not parse, the merged values stand in.
+                       (condition-case nil
+                           (ecard-compat-parse text)
+                         (error final-vc)))))
+                   (t
+                    (ecard-carddav-put-ecard addressbook path final-vc etag le))))
+                 (server-uid-after-put
+                  (and (ecard-carddav-resource-p new-resource)
+                       (let ((vc (oref new-resource ecard)))
+                         (and vc (ecard-get-property-value vc 'uid)))))
+                 ;; If the server normalized the UID on PUT, the org entry
+                 ;; must adopt that form; otherwise the next sync's
+                 ;; UID-based lookup would miss.
+                 (final-uid (or server-uid-after-put uid)))
+            (unless (eq new-resource server-resource)
+              (ecard-sync--replace-cached-resource server-resource new-resource))
 
-          ;; PUT succeeded; now safe to mutate the buffer.
-          (when preserve-old-id
-            (org-set-property "OLD_ID" preserve-old-id))
-          (when update-org-id
-            (org-set-property "ID" final-uid))
-          (when (and final-uid
-                     (not (equal final-uid
-                                 (ecard-get-property-value final-vc 'uid))))
-            (ecard-set-property final-vc 'uid final-uid))
-          (ecard-sync-ecard-to-org final-vc)
+            ;; PUT succeeded; now safe to mutate the buffer.
+            (when preserve-old-id
+              (org-set-property "OLD_ID" preserve-old-id))
+            (when update-org-id
+              (org-set-property "ID" final-uid))
+            (when (and final-uid
+                       (not (equal final-uid
+                                   (ecard-get-property-value final-vc 'uid))))
+              (ecard-set-property final-vc 'uid final-uid))
+            (ecard-sync-ecard-to-org final-vc)
 
-          (org-back-to-heading t)
-          (org-set-property "SYNCED"
-                            (format-time-string "[%Y-%m-%d %a %H:%M]"))
-          ;; Both sides now hold FINAL-VC: that is what the next sync
-          ;; measures additions and deletions against.
-          (org-set-property ecard-sync-base-property
-                            (ecard-sync--format-base
-                             (ecard-sync--base-of final-vc)))
+            (org-back-to-heading t)
+            (org-set-property "SYNCED"
+                              (format-time-string "[%Y-%m-%d %a %H:%M]"))
+            ;; Both sides now hold FINAL-VC: that is what the next sync
+            ;; measures additions and deletions against.
+            (org-set-property ecard-sync-base-property
+                              (ecard-sync--format-base
+                               (ecard-sync--base-of final-vc)))
 
-          (message "Synced \"%s\": %s" local-fn action))))))
+            (message "Synced \"%s\": %s" local-fn action)
+            (list :remote (cond ((null server-resource) 'created)
+                                ((eq new-resource server-resource) nil)
+                                (t 'changed))
+                  :local (unless (equal before (ecard-sync--entry-signature))
+                           'changed))))))))
 
 (defcustom ecard-sync-error-budget 10
   "Number of consecutive errors that abort `ecard-sync-all-entries'.
@@ -1701,14 +1842,19 @@ Set to nil to disable tag-based filtering and rely on
                  (string :tag "Tag name"))
   :group 'ecard-sync)
 
-(defcustom ecard-sync-entry-properties '("EMAIL" "PHONE" "ADDRESS")
+(defcustom ecard-sync-entry-properties
+  '("EMAIL" "PHONE" "ADDRESS" "ID" "SYNCED")
   "Org property names whose presence marks a heading as a contact.
 A heading qualifies for `ecard-sync-all-entries' if it carries the
-`ecard-sync-entry-tag' OR has at least one of these properties.  An
-entry matched only by `ID' would not qualify, because nearly every
-org-id-tracked heading has an ID -- requiring at least one
-contact-shaped property avoids accidentally syncing every heading
-that ever passed through `org-id-get-create'."
+`ecard-sync-entry-tag' OR has a value for at least one of these
+properties.  A name stands for its numbered and typed forms as well:
+PHONE for PHONE2 and PHONE_WORK, ADDRESS for ADDRESS3.
+
+ID and SYNCED are listed because, in a file of contacts, a heading
+that was given an ID or was synced before is a contact even when it
+has no address of any kind yet.  Where headings that are not contacts
+carry an ID, remove the two from this list, or mark those headings
+with `ecard-sync-exclude-tag'."
   :type '(repeat string)
   :group 'ecard-sync)
 
@@ -1727,6 +1873,18 @@ predicate is exactly to opt out of the defaults."
                  function)
   :group 'ecard-sync)
 
+(defun ecard-sync--has-property-p (name)
+  "Return non-nil when the entry at point has a value for property NAME.
+The numbered and typed forms of NAME count: NAME2, NAME_WORK."
+  (let ((regexp (format "\\`%s\\(?:_[A-Z]+\\)?[0-9]*\\'"
+                        (regexp-quote (upcase name))))
+        (case-fold-search nil))
+    (cl-some (lambda (cell)
+               (and (string-match-p regexp (upcase (car cell)))
+                    (stringp (cdr cell))
+                    (not (string-blank-p (cdr cell)))))
+             (org-entry-properties nil 'standard))))
+
 (defun ecard-sync--entry-is-contact-p ()
   "Return non-nil when the heading at point should be synced as a contact.
 Honors `ecard-sync-entry-predicate' if set; otherwise checks for
@@ -1741,29 +1899,97 @@ the buffer and uploads each as a vCard (H-SYNC-5)."
    (t
     (or (and ecard-sync-entry-tag
              (member ecard-sync-entry-tag (org-get-tags nil t)))
-        (cl-some (lambda (prop)
-                   (let ((v (org-entry-get nil prop)))
-                     (and v (not (string-empty-p (string-trim v))))))
+        (cl-some #'ecard-sync--has-property-p
                  ecard-sync-entry-properties)))))
+
+(defun ecard-sync--skip-reason ()
+  "Return nil when the heading at point is to be synced.
+Otherwise return a list (KIND REASON FIX): KIND is `excluded' for a
+heading left out on purpose and `not-contact' for one that is not
+taken for a contact, REASON says why, and FIX what to change."
+  (cond
+   ((ecard-sync--excluded-p)
+    (list 'excluded
+          (format "left out on purpose by %s" ecard-sync-exclude-tag)
+          (format "remove %s from it to sync it" ecard-sync-exclude-tag)))
+   ((ecard-sync--entry-is-contact-p) nil)
+   (t
+    (list 'not-contact
+          (if (functionp ecard-sync-entry-predicate)
+              "`ecard-sync-entry-predicate' does not take it for a contact"
+            (format "not taken for a contact: it has %sno value for any of %s"
+                    (if ecard-sync-entry-tag
+                        (format "no tag %s and " ecard-sync-entry-tag)
+                      "")
+                    (mapconcat #'identity ecard-sync-entry-properties ", ")))
+          (concat
+           (if (functionp ecard-sync-entry-predicate)
+               "change the predicate"
+             (format "give it %sone of these properties"
+                     (if ecard-sync-entry-tag
+                         (format "the tag %s or " ecard-sync-entry-tag)
+                       "")))
+           (if ecard-sync-exclude-tag
+               (format ", or the tag %s to leave it out on purpose"
+                       ecard-sync-exclude-tag)
+             ""))))))
 
 (defvar ecard-sync--error-log-buffer-name "*ecard-sync errors*"
   "Name of the buffer where `ecard-sync-all-entries' logs failures.")
 
-(defun ecard-sync--log-error (heading err)
+(defvar ecard-sync--log-lines 0
+  "Number of lines that the sync in progress has logged.")
+
+(defvar ecard-sync--log-header nil
+  "Line to log before the first line of the sync in progress, or nil.")
+
+(defun ecard-sync--log (heading line kind reason &optional fix)
+  "Log one line about HEADING, at LINE, to the error log buffer.
+KIND is a symbol that names what happened, REASON says why, and FIX
+what to do about it.  LINE and FIX may be nil."
+  (with-current-buffer (get-buffer-create ecard-sync--error-log-buffer-name)
+    (goto-char (point-max))
+    (when (and ecard-sync--log-header (zerop ecard-sync--log-lines))
+      (insert ecard-sync--log-header "\n"))
+    (insert (format "[%s] %s%s :: %s :: %s%s\n"
+                    (format-time-string "%Y-%m-%d %H:%M:%S")
+                    (or heading "<no heading>")
+                    (if line (format " (line %d)" line) "")
+                    kind reason
+                    (if fix (concat "  Fix: " fix) ""))))
+  (setq ecard-sync--log-lines (1+ ecard-sync--log-lines)))
+
+(defun ecard-sync--error-fix (err)
+  "Return what to do about ERR, a condition that stopped the sync of an entry."
+  (let ((status (and (consp err) (cl-find-if #'integerp (cdr err)))))
+    (cond
+     ((or (eq (car-safe err) 'ecard-carddav-conflict-error)
+          (eql status 412))
+      "the card changed on the server meanwhile; sync the entry again")
+     ((memq status '(401 403))
+      "check the user name, password and rights of `ecard-sync-server'")
+     ((eql status 400)
+      (concat "the server refused the card as invalid; look for a malformed"
+              " value among the entry's properties, then run"
+              " `ecard-sync-entry' on it"))
+     ((and status (>= status 500))
+      "the server failed; see its log, then sync again")
+     (t
+      (concat "run `ecard-sync-entry' on the heading, with `debug-on-error'"
+              " set, to see where it fails")))))
+
+(defun ecard-sync--log-error (heading err &optional line)
   "Append a one-line summary of ERR (and HEADING) to the error log buffer.
-Each call records both the message form and the underlying signal
-data, because `error-message-string' on a structured signal like
+LINE, if given, is the line of the heading.  Each call records both
+the message form and the underlying signal data, because
+`error-message-string' on a structured signal like
 `ecard-carddav-http-error' would otherwise lose the status code that
 makes the failure actionable (H-SYNC-6)."
-  (let ((buf (get-buffer-create ecard-sync--error-log-buffer-name)))
-    (with-current-buffer buf
-      (goto-char (point-max))
-      (insert (format "[%s] %s :: %s :: %S\n"
-                      (format-time-string "%Y-%m-%d %H:%M:%S")
-                      (or heading "<no heading>")
-                      (or (and (consp err) (symbolp (car err)) (car err))
-                          'error)
-                      err)))))
+  (ecard-sync--log heading line
+                   (or (and (consp err) (symbolp (car err)) (car err))
+                       'error)
+                   (format "%S" err)
+                   (ecard-sync--error-fix err)))
 
 (defun ecard-sync--abort-on-fatal-p (err)
   "Return non-nil when ERR represents a server condition we must NOT retry.
@@ -1783,6 +2009,151 @@ spares the server an avoidable DoS-shaped request burst (H-SYNC-6)."
                              (>= item 500))))
                   data))))
 
+(defun ecard-sync--settle-gone (gone hold)
+  "Settle GONE, the entries whose card is gone from the server.
+GONE is a list of (MARKER . NAME).  An entry is deleted when
+`ecard-sync-deletions' allows it; no entry is deleted when HOLD is
+non-nil or there are more than `ecard-sync-deletion-limit'.  Each
+entry that stays is logged.  Return (DELETED . KEPT), two numbers."
+  (let ((deleted 0) (kept 0)
+        (many (> (length gone) ecard-sync-deletion-limit)))
+    ;; From the end of the buffer, so that the lines logged stay right.
+    (dolist (cell (sort (copy-sequence gone)
+                        (lambda (a b) (> (car a) (car b)))))
+      (save-excursion
+        (goto-char (car cell))
+        (if (and (not hold) (not many)
+                 (ecard-sync--confirm-deletion
+                  (format "The card of \"%s\" is gone from the server.  Delete this entry? "
+                          (cdr cell))))
+            (progn
+              (ecard-sync--delete-entry)
+              (setq deleted (1+ deleted)))
+          (setq kept (1+ kept))
+          (ecard-sync--log
+           (cdr cell) (line-number-at-pos nil t) 'card-gone
+           (cond
+            (many
+             (format "its card is gone from the server, as with %d entries in all, more than `ecard-sync-deletion-limit'; none was deleted"
+                     (length gone)))
+            (hold "its card is gone from the server; the sync stopped early, so the entry was kept")
+            (t "its card is gone from the server; the entry was kept"))
+           (format "delete the entry, or remove its :%s: property to send it up again"
+                   ecard-sync-base-property))))
+      (set-marker (car cell) nil))
+    (cons deleted kept)))
+
+(defun ecard-sync--walk ()
+  "Sync every contact of the current buffer with its card.
+Return the status plist that `ecard-sync-all-entries' describes."
+  (let ((count 0) (errors 0) (skipped 0) (excluded 0)
+        (unchanged 0) (created 0) (remote 0) (local 0)
+        (consecutive-errors 0)
+        (aborted nil)
+        (gone nil))
+    (let ((ecard-sync--gone-function
+           (lambda (fn) (push (cons (point-marker) fn) gone))))
+      (save-excursion
+        (org-map-entries
+         (lambda ()
+           (unless aborted
+             (let ((heading (org-get-heading t t t t))
+                   (line (line-number-at-pos nil t))
+                   ;; H-SYNC-5: skip headings that don't look like a
+                   ;; contact, and say why.
+                   (skip (ecard-sync--skip-reason)))
+               (if skip
+                   (progn
+                     (if (eq (car skip) 'excluded)
+                         (setq excluded (1+ excluded))
+                       (setq skipped (1+ skipped)))
+                     (ecard-sync--log heading line (nth 0 skip)
+                                      (nth 1 skip) (nth 2 skip)))
+                 (condition-case err
+                     (let* ((result (ecard-sync--do-entry))
+                            (there (plist-get result :remote))
+                            (here (plist-get result :local)))
+                       (setq consecutive-errors 0)
+                       (unless (eq there 'gone)
+                         (setq count (1+ count))
+                         (pcase there
+                           ('created (setq created (1+ created)))
+                           ('changed (setq remote (1+ remote))))
+                         (when here (setq local (1+ local)))
+                         (unless (or there here)
+                           (setq unchanged (1+ unchanged)))))
+                   ;; `quit' propagates cleanly so C-g actually
+                   ;; interrupts mid-loop (H-SYNC-6).
+                   (quit
+                    (setq aborted 'quit)
+                    (signal (car err) (cdr err)))
+                   ;; Fatal server condition: log, mark aborted,
+                   ;; stop walking.
+                   (ecard-carddav-http-error
+                    (setq errors (1+ errors))
+                    (ecard-sync--log-error heading err line)
+                    (when (ecard-sync--abort-on-fatal-p err)
+                      (setq aborted 'fatal)))
+                   (error
+                    (setq errors (1+ errors)
+                          consecutive-errors (1+ consecutive-errors))
+                    (ecard-sync--log-error heading err line)
+                    (when (>= consecutive-errors ecard-sync-error-budget)
+                      (setq aborted 'budget))))))))
+         nil 'file)))
+    (let ((settled (ecard-sync--settle-gone gone aborted)))
+      (list :synced count :errors errors :skipped skipped
+            :excluded excluded :unchanged unchanged :created created
+            :remote-changed remote :local-changed local
+            :deleted-here (car settled) :gone-kept (cdr settled)
+            :aborted aborted))))
+
+(defun ecard-sync--summary (status)
+  "Return a sentence that tells STATUS, the outcome of a sync."
+  (let* ((n (lambda (key) (or (plist-get status key) 0)))
+         (left (delq nil
+                     (mapcar
+                      (lambda (cell)
+                        (and (> (funcall n (car cell)) 0)
+                             (format "%d %s" (funcall n (car cell))
+                                     (cdr cell))))
+                      '((:errors . "failed")
+                        (:skipped . "not taken for contacts")
+                        (:excluded . "left out on purpose")
+                        (:gone-kept . "kept though the card is gone")
+                        (:undeleted . "cards kept though the entry is gone")
+                        (:named . "cards whose name another heading has")
+                        (:cards-skipped . "cards without a UID or a name, or groups"))))))
+    (concat
+     (pcase (plist-get status :aborted)
+       ('fatal "Sync aborted on fatal server error.  ")
+       ('budget (format "Sync aborted after %d consecutive errors.  "
+                        ecard-sync-error-budget))
+       (_ ""))
+     (format "Synced %d entries: %d unchanged; new %d up, %d down; deleted %d up, %d down; changed %d here, %d on server."
+             (funcall n :synced) (funcall n :unchanged)
+             (funcall n :created) (funcall n :pulled)
+             (funcall n :deleted-there) (funcall n :deleted-here)
+             (funcall n :local-changed) (funcall n :remote-changed))
+     (and left
+          (format "  Not synced: %s.  See %s"
+                  (mapconcat #'identity left ", ")
+                  ecard-sync--error-log-buffer-name)))))
+
+(defun ecard-sync--finish (status)
+  "Tell STATUS, the outcome of a sync, and show what was logged.
+Return STATUS with the number of lines logged added as :logged."
+  (message "%s" (ecard-sync--summary status))
+  (when (and (> ecard-sync--log-lines 0) (not noninteractive))
+    (display-buffer ecard-sync--error-log-buffer-name))
+  (append status (list :logged ecard-sync--log-lines)))
+
+(defun ecard-sync--run-header ()
+  "Return the line that heads the log of a sync of the current buffer."
+  (format "== Sync of %s at %s =="
+          (or buffer-file-name (buffer-name))
+          (format-time-string "%Y-%m-%d %H:%M:%S")))
+
 ;;;###autoload
 (defun ecard-sync-all-entries ()
   "Synchronize all org-contacts entries in current buffer.
@@ -1793,14 +2164,24 @@ caller's iteration cursor.  Filters headings via
 `ecard-sync--entry-is-contact-p' so we do not turn an unrelated
 `* Meeting notes' heading into a vCard (H-SYNC-5).
 
-Errors are routed through `ecard-sync--log-error' so the user can read
-the full backtrace in `*ecard-sync errors*' instead of seeing only the
-last `(message ...)' in the echo area, and the loop aborts immediately
-on a fatal server condition (401, 403, 5xx) instead of issuing the
-same broken request once per heading (H-SYNC-6).
+Every heading that is not synced gets a line in `*ecard-sync errors*':
+its text and line, why it was not synced, and what to change.  That
+covers a heading left out by `ecard-sync-exclude-tag', one that is
+not taken for a contact, one whose sync failed, and one whose card
+is gone from the server and that was kept.  The buffer is shown at
+the end when it got such lines.  The loop aborts immediately on a
+fatal server condition (401, 403, 5xx) instead of issuing the same
+broken request once per heading (H-SYNC-6).
 
-Return a plist (:synced N :errors N :skipped N :aborted WHY), where
-WHY is nil when the walk reached the end."
+An entry that was synced before and whose card is gone is deleted,
+as `ecard-sync-deletions' allows.
+
+Return a plist of numbers: :synced, the entries synced, of which
+:unchanged on both sides, :created on the server, :remote-changed,
+:local-changed; :deleted-here and :gone-kept for the entries whose
+card is gone; :errors, :skipped (not taken for a contact),
+:excluded, and :logged.  :aborted is nil when the walk reached the
+end."
   (interactive)
   (unless (derived-mode-p 'org-mode)
     (user-error "Not in org-mode buffer"))
@@ -1808,62 +2189,10 @@ WHY is nil when the walk reached the end."
   ;; pay the advice-add/remove cost a single time and so a `quit' from
   ;; the user mid-loop still tears it down via `unwind-protect'
   ;; (H-SYNC-1).
-  (ecard-sync--with-url-fix
-   (let ((count 0)
-         (errors 0)
-         (skipped 0)
-         (consecutive-errors 0)
-         (aborted nil))
-     (save-excursion
-       (org-map-entries
-        (lambda ()
-          (unless aborted
-            (cond
-             ;; H-SYNC-5: skip headings that don't look like a contact.
-             ((not (ecard-sync--entry-is-contact-p))
-              (setq skipped (1+ skipped)))
-             (t
-              (let ((heading (org-get-heading t t t t)))
-                (condition-case err
-                    (progn
-                      (ecard-sync--do-entry)
-                      (setq count (1+ count)
-                            consecutive-errors 0))
-                  ;; `quit' propagates cleanly so C-g actually
-                  ;; interrupts mid-loop (H-SYNC-6).
-                  (quit
-                   (setq aborted 'quit)
-                   (signal (car err) (cdr err)))
-                  ;; Fatal server condition: log, mark aborted,
-                  ;; stop walking.
-                  (ecard-carddav-http-error
-                   (setq errors (1+ errors))
-                   (ecard-sync--log-error heading err)
-                   (when (ecard-sync--abort-on-fatal-p err)
-                     (setq aborted 'fatal)))
-                  (error
-                   (setq errors (1+ errors)
-                         consecutive-errors (1+ consecutive-errors))
-                   (ecard-sync--log-error heading err)
-                   (when (>= consecutive-errors ecard-sync-error-budget)
-                     (setq aborted 'budget)))))))))
-        nil 'file))
-     (cond
-      ((eq aborted 'fatal)
-       (message "Sync aborted on fatal server error (synced %d, errors %d, skipped %d).  See %s"
-                count errors skipped ecard-sync--error-log-buffer-name))
-      ((eq aborted 'budget)
-       (message "Sync aborted after %d consecutive errors (synced %d, errors %d, skipped %d).  See %s"
-                ecard-sync-error-budget count errors skipped
-                ecard-sync--error-log-buffer-name))
-      (t
-       (if (zerop errors)
-           (message "Synced %d entries (%d skipped)" count skipped)
-         (message "Synced %d entries (%d errors, %d skipped).  See %s"
-                  count errors skipped
-                  ecard-sync--error-log-buffer-name))))
-     (list :synced count :errors errors :skipped skipped
-           :aborted aborted))))
+  (let ((ecard-sync--log-lines 0)
+        (ecard-sync--log-header (ecard-sync--run-header)))
+    (ecard-sync--finish
+     (ecard-sync--with-url-fix (ecard-sync--walk)))))
 
 ;;; Pulling contacts that only the server has
 
@@ -1917,16 +2246,104 @@ The entry is marked as synced, with the server's values as its record."
     (org-set-property ecard-sync-base-property
                       (ecard-sync--format-base (ecard-sync--base-of mapped)))))
 
-(defun ecard-sync--pull-new ()
+(defun ecard-sync--record-file (addressbook)
+  "Return the file that records what this buffer and ADDRESSBOOK both hold.
+Nil when no record is kept; see `ecard-sync-state-directory'."
+  (and ecard-sync-state-directory buffer-file-name
+       (expand-file-name
+        (concat (sha1 (concat (file-truename buffer-file-name) "\n"
+                              (oref addressbook url)))
+                ".eld")
+        ecard-sync-state-directory)))
+
+(defun ecard-sync--read-record (file)
+  "Return the UIDs recorded in FILE as a hash table, or nil without a record."
+  (when (and file (file-readable-p file))
+    (let ((uids (condition-case nil
+                    (with-temp-buffer
+                      (insert-file-contents file)
+                      (read (current-buffer)))
+                  (error nil)))
+          (table (make-hash-table :test #'equal)))
+      (when (listp uids)
+        (dolist (uid uids)
+          (when (stringp uid)
+            (puthash uid t table))))
+      table)))
+
+(defun ecard-sync--write-record (file addressbook kept)
+  "Record in FILE the UIDs that this buffer and ADDRESSBOOK both hold.
+KEPT lists more UIDs to record: those of cards whose entry is gone
+and that were not deleted, so that the next sync asks again."
+  (when file
+    (let ((ids (car (ecard-sync--local-index)))
+          (uids (copy-sequence kept)))
+      (dolist (entry (ecard-sync--ensure-resources addressbook))
+        (let ((uid (and (cdr entry)
+                        (ecard-get-property-value (cdr entry) 'uid))))
+          (when (and (stringp uid) (gethash (string-trim uid) ids))
+            (push (string-trim uid) uids))))
+      (make-directory (file-name-directory file) t)
+      (with-temp-file file
+        (let ((print-length nil) (print-level nil))
+          (prin1 (sort (delete-dups uids) #'string<) (current-buffer)))
+        (insert "\n")))))
+
+(defun ecard-sync--delete-cards (addressbook dropped)
+  "Delete from ADDRESSBOOK the cards in DROPPED, whose entries are gone.
+DROPPED is a list of (RESOURCE . ECARD).  A card is deleted when
+`ecard-sync-deletions' allows it, and none is when there are more
+than `ecard-sync-deletion-limit'.  Each card that stays is logged.
+Return (DELETED . KEPT): a number, and the UIDs of the cards kept."
+  (let ((deleted 0) (kept nil)
+        (many (> (length dropped) ecard-sync-deletion-limit)))
+    (dolist (entry dropped)
+      (let* ((resource (car entry))
+             (uid (string-trim (ecard-get-property-value (cdr entry) 'uid)))
+             (fn (string-trim (ecard-get-property-value (cdr entry) 'fn)))
+             (why nil))
+        (if (and (not many)
+                 (ecard-sync--confirm-deletion
+                  (format "The entry of \"%s\" is gone from this buffer.  Delete its card from the server? "
+                          fn)))
+            (condition-case err
+                (progn
+                  (ecard-carddav-delete-resource
+                   addressbook (oref resource url) (oref resource etag))
+                  (when (consp ecard-sync--resource-cache)
+                    (setq ecard-sync--resource-cache
+                          (delq entry ecard-sync--resource-cache)))
+                  (setq deleted (1+ deleted)))
+              (ecard-carddav-error
+               (push uid kept)
+               (ecard-sync--log-error fn err)))
+          (setq why (if many
+                        (format "its entry is gone from this buffer, as with %d cards in all, more than `ecard-sync-deletion-limit'; none was deleted"
+                                (length dropped))
+                      "its entry is gone from this buffer; the card was kept"))
+          (push uid kept)
+          (ecard-sync--log
+           fn nil 'entry-gone why
+           "delete the card on the server, or run `ecard-sync-pull-new' to bring the contact back"))))
+    (cons deleted (nreverse kept))))
+
+(defun ecard-sync--pull-new (&optional known)
   "Add an entry for each contact that only the server has.
-Return a list (ADDED NAMED SKIPPED): the entries added, the cards
-left out because a heading of that name exists without the card's
-UID, and the cards left out as groups or for want of a UID or a name.
-Uses the resources that are cached, if any."
+KNOWN, if given, is a hash table of the UIDs that both sides held at
+the last sync: a card with such a UID and no heading was deleted
+here, and is deleted from the server as `ecard-sync-deletions' allows
+instead of being added again.
+
+Return a list (ADDED NAMED SKIPPED DELETED KEPT): the entries added,
+the cards left out because a heading of that name exists without the
+card's UID, the cards left out as groups or for want of a UID or a
+name, the cards deleted, and the UIDs of the cards that were kept
+though their entry is gone.  Uses the resources that are cached, if
+any."
   (let* ((addressbook (ecard-sync--get-addressbook))
          (entries (ecard-sync--ensure-resources addressbook))
          (index (ecard-sync--local-index))
-         (added 0) (named nil) (skipped 0))
+         (added 0) (named nil) (skipped 0) (dropped nil))
     (save-excursion
       (save-restriction
         (widen)
@@ -1936,22 +2353,38 @@ Uses the resources that are cached, if any."
                  (uid (and vc (ecard-get-property-value vc 'uid)))
                  (fn (and vc (ecard-get-property-value vc 'fn))))
             (cond
+             ((and vc (ecard-sync--group-card-p vc (oref resource ecard-data)))
+              (setq skipped (1+ skipped)))
              ((or (null vc)
                   (not (stringp uid)) (string-blank-p uid)
-                  (not (stringp fn)) (string-blank-p fn)
-                  (ecard-sync--group-card-p vc (oref resource ecard-data)))
-              (setq skipped (1+ skipped)))
+                  (not (stringp fn)) (string-blank-p fn))
+              (setq skipped (1+ skipped))
+              (ecard-sync--log
+               (format "card %s" (oref resource url)) nil 'card-skipped
+               (cond ((null vc) "the card could not be read")
+                     ((or (not (stringp uid)) (string-blank-p uid))
+                      "the card has no UID")
+                     (t "the card has no name (FN)"))
+               "correct the card on the server"))
              ((gethash (string-trim uid) (car index)))
+             ((and known (gethash (string-trim uid) known))
+              (push entry dropped))
              ;; A heading of this name that is not linked to the card:
              ;; `ecard-sync-entry' on it asks whether they are the same.
              ((gethash (downcase (string-trim fn)) (cdr index))
-              (push (string-trim fn) named))
+              (push (string-trim fn) named)
+              (ecard-sync--log
+               (string-trim fn) nil 'name-taken
+               (format "the card with UID %s was not added: a heading has its name with another :ID:"
+                       (string-trim uid))
+               "run `ecard-sync-entry' on that heading to link the two"))
              (t
               (ecard-sync--insert-entry resource vc)
               (puthash (string-trim uid) t (car index))
               (puthash (downcase (string-trim fn)) t (cdr index))
               (setq added (1+ added))))))))
-    (list added (nreverse named) skipped)))
+    (let ((gone (ecard-sync--delete-cards addressbook (nreverse dropped))))
+      (list added (nreverse named) skipped (car gone) (cdr gone)))))
 
 (defun ecard-sync--report-pull (result)
   "Return a sentence that tells RESULT of `ecard-sync--pull-new'."
@@ -1976,38 +2409,57 @@ are skipped.
 
 New entries go to the end of the buffer, at the top level, marked as
 synced.  Nothing is sent to the server, and no existing entry is
-changed.  Return the number of entries added."
+changed.  A contact whose entry was deleted here comes back: it is
+`ecard-sync-buffer' that carries deletions over.  Return the number
+of entries added."
   (interactive)
   (unless (derived-mode-p 'org-mode)
     (user-error "Not in org-mode buffer"))
   (setq ecard-sync--resource-cache nil)
-  (let ((result (ecard-sync--with-url-fix (ecard-sync--pull-new))))
+  (let* ((ecard-sync--log-lines 0)
+         (ecard-sync--log-header (ecard-sync--run-header))
+         (result (ecard-sync--with-url-fix (ecard-sync--pull-new))))
     (message "%s" (ecard-sync--report-pull result))
     (car result)))
 
 ;;;###autoload
 (defun ecard-sync-buffer ()
   "Synchronize the current buffer with the server, in both directions.
-First `ecard-sync-all-entries' merges every contact here with its
-card, creating the cards that the server lacks.  Then, unless that
-stopped on errors, an entry is added for each contact that only the
-server has, as `ecard-sync-pull-new' does."
+First every contact here is merged with its card, as
+`ecard-sync-all-entries' does, creating the cards that the server
+lacks.  Then, unless that stopped on errors, an entry is added for
+each contact that only the server has, as `ecard-sync-pull-new' does.
+
+Deletions are carried over as `ecard-sync-deletions' allows.  An
+entry whose card is gone from the server is deleted.  A card whose
+entry is gone from this buffer is deleted from the server; that
+needs the record kept in `ecard-sync-state-directory', so it works
+from the second sync of a file on.
+
+Return the plist of `ecard-sync-all-entries', with :pulled,
+:deleted-there, :undeleted, :named and :cards-skipped added."
   (interactive)
   (unless (derived-mode-p 'org-mode)
     (user-error "Not in org-mode buffer"))
   (setq ecard-sync--resource-cache nil)
-  (let* ((status (ecard-sync-all-entries))
-         (sent (format "Synced %d entries (%d errors, %d skipped)"
-                       (plist-get status :synced)
-                       (plist-get status :errors)
-                       (plist-get status :skipped))))
-    (if (plist-get status :aborted)
-        (message "%s, then stopped: nothing pulled.  See %s"
-                 sent ecard-sync--error-log-buffer-name)
-      (message "%s.  %s" sent
-               (ecard-sync--report-pull
-                (ecard-sync--with-url-fix (ecard-sync--pull-new)))))
-    status))
+  (let ((ecard-sync--log-lines 0)
+        (ecard-sync--log-header (ecard-sync--run-header)))
+    (ecard-sync--finish
+     (ecard-sync--with-url-fix
+      (let ((status (ecard-sync--walk)))
+        (if (plist-get status :aborted)
+            status
+          (let* ((addressbook (ecard-sync--get-addressbook))
+                 (file (ecard-sync--record-file addressbook))
+                 (result (ecard-sync--pull-new
+                          (ecard-sync--read-record file))))
+            (ecard-sync--write-record file addressbook (nth 4 result))
+            (append status
+                    (list :pulled (nth 0 result)
+                          :named (length (nth 1 result))
+                          :cards-skipped (nth 2 result)
+                          :deleted-there (nth 3 result)
+                          :undeleted (length (nth 4 result)))))))))))
 
 (provide 'ecard-sync)
 ;;; ecard-sync.el ends here

@@ -1174,7 +1174,9 @@ The lines of its group go with it; the other lines stay."
                 :base-url "https://test.example.com"))
          (ecard-sync--addressbook-cache nil)
          (ecard-sync--resource-cache nil)
-         (ecard-sync-addressbook-name nil))
+         (ecard-sync-addressbook-name nil)
+         ;; No test may write a record into the user's own directory.
+         (ecard-sync-state-directory nil))
      (ecard-carddav-mock-add-addressbook
       mock "/addressbooks/user/contacts/" "Test Contacts" "Test")
      (dolist (card ,cards)
@@ -1330,6 +1332,418 @@ Radicale refuses a card with two N lines."
     (should (cdr rendered))
     (should (equal (ecard-sync-test--n-lines (car rendered))
                    '("N:Doe;Jane;;;")))))
+
+;;; Reporting, the contact rule, exclusion, counts and deletions
+
+(defmacro ecard-sync-test--with-file (text &rest body)
+  "Run BODY in a buffer that visits a scratch Org file holding TEXT.
+The error log and the record of synced UIDs are scratch ones too."
+  (declare (indent 1))
+  `(let* ((file (make-temp-file "ecard-sync-test" nil ".org" ,text))
+          (state (make-temp-file "ecard-sync-state" t))
+          (ecard-sync-state-directory (file-name-as-directory state))
+          (ecard-sync--error-log-buffer-name " *ecard-sync-test-report*")
+          (buffer (find-file-noselect file)))
+     (when (get-buffer ecard-sync--error-log-buffer-name)
+       (kill-buffer ecard-sync--error-log-buffer-name))
+     (unwind-protect
+         (with-current-buffer buffer ,@body)
+       (with-current-buffer buffer (set-buffer-modified-p nil))
+       (kill-buffer buffer)
+       (when (get-buffer ecard-sync--error-log-buffer-name)
+         (kill-buffer ecard-sync--error-log-buffer-name))
+       (delete-file file)
+       (delete-directory state t))))
+
+(defun ecard-sync-test--log ()
+  "Return the text of the scratch error log, or the empty string."
+  (if (get-buffer ecard-sync--error-log-buffer-name)
+      (with-current-buffer ecard-sync--error-log-buffer-name (buffer-string))
+    ""))
+
+(defun ecard-sync-test--goto (heading)
+  "Move point to the heading whose text is HEADING."
+  (goto-char (point-min))
+  (re-search-forward (format "^\\* %s$" (regexp-quote heading)))
+  (beginning-of-line))
+
+(ert-deftest ecard-sync-test-rule-takes-id-synced-and-typed-names ()
+  "A heading with an ID, a SYNCED stamp or a typed property is a contact."
+  (with-temp-buffer
+    (org-mode)
+    (insert "* Only Id\n:PROPERTIES:\n:ID: id-1\n:END:\n"
+            "* Only Synced\n:PROPERTIES:\n:SYNCED: [2026-01-30 Fri 10:57]\n:END:\n"
+            "* Work Phone\n:PROPERTIES:\n:PHONE_WORK: +1 555 0100\n:END:\n"
+            "* Third Address\n:PROPERTIES:\n:ADDRESS3: 1 Main St\n:END:\n"
+            "* Second Mail\n:PROPERTIES:\n:EMAIL2: a@example.com\n:END:\n"
+            "* Empty Mail\n:PROPERTIES:\n:EMAIL:\n:END:\n"
+            "* Other\n:PROPERTIES:\n:ORG: Acme\n:EMAILS: no\n:END:\n"
+            "* Bare\n")
+    (let ((ecard-sync-entry-predicate nil)
+          (ecard-sync-exclude-tag "NOSYNC")
+          found)
+      (org-map-entries
+       (lambda ()
+         (push (cons (org-get-heading t t t t)
+                     (and (ecard-sync--entry-is-contact-p) t))
+               found)))
+      (should (equal (nreverse found)
+                     '(("Only Id" . t) ("Only Synced" . t) ("Work Phone" . t)
+                       ("Third Address" . t) ("Second Mail" . t)
+                       ("Empty Mail") ("Other") ("Bare")))))))
+
+(ert-deftest ecard-sync-test-exclusion-by-tag-or-property ()
+  "A heading with the exclusion tag or property is left out, and says so."
+  (with-temp-buffer
+    (org-mode)
+    (insert "* Events :NOSYNC:\n:PROPERTIES:\n:ID: id-1\n:END:\n"
+            "* Notes\n:PROPERTIES:\n:ID: id-2\n:NOSYNC: t\n:END:\n"
+            "* Jane Doe\n:PROPERTIES:\n:ID: id-3\n:END:\n")
+    (let ((ecard-sync-exclude-tag "NOSYNC")
+          (ecard-sync-entry-predicate nil)
+          kinds)
+      (org-map-entries
+       (lambda () (push (car (ecard-sync--skip-reason)) kinds)))
+      (should (equal (nreverse kinds) '(excluded excluded nil)))
+      (goto-char (point-min))
+      (should (string-match-p "NOSYNC" (nth 1 (ecard-sync--skip-reason))))
+      ;; `ecard-sync-entry' refuses such a heading before it asks the server.
+      (cl-letf (((symbol-function 'ecard-sync--do-entry)
+                 (lambda () (error "Must not sync"))))
+        (should-error (ecard-sync-entry) :type 'user-error))
+      ;; With the exclusion turned off, the heading is a contact again.
+      (let ((ecard-sync-exclude-tag nil))
+        (should-not (ecard-sync--skip-reason))))))
+
+(ert-deftest ecard-sync-test-predicate-still-replaces-the-rule ()
+  "A predicate decides alone, and the reason given names it."
+  (with-temp-buffer
+    (org-mode)
+    (insert "* Jane Doe\n:PROPERTIES:\n:ID: id-3\n:EMAIL: j@example.com\n:END:\n")
+    (goto-char (point-min))
+    (let ((ecard-sync-entry-predicate #'ignore))
+      (should-not (ecard-sync--entry-is-contact-p))
+      (let ((skip (ecard-sync--skip-reason)))
+        (should (eq (car skip) 'not-contact))
+        (should (string-match-p "ecard-sync-entry-predicate" (nth 1 skip)))))))
+
+(ert-deftest ecard-sync-test-every-unsynced-heading-is-reported ()
+  "Each heading that is not synced has a line: text, line, reason and fix."
+  (ecard-sync-test--with-mock nil
+                              (ecard-sync-test--with-file
+                               (concat "* Jane Doe\n:PROPERTIES:\n:ID: uid-1\n:EMAIL: j@example.com\n:END:\n"
+                                       "* Events :NOSYNC:\n:PROPERTIES:\n:ID: uid-2\n:END:\n"
+                                       "* Loose Notes\nSome text.\n"
+                                       "* Broken One\n:PROPERTIES:\n:ID: uid-3\n:END:\n")
+                               (let* ((do-entry (symbol-function 'ecard-sync--do-entry))
+                                      (shown nil)
+                                      (noninteractive nil)
+                                      (status
+                                       (cl-letf (((symbol-function 'ecard-sync--do-entry)
+                                                  (lambda ()
+                                                    (if (equal (org-get-heading t t t t) "Broken One")
+                                                        (signal 'ecard-carddav-http-error
+                                                                (list "Failed to put resource" 400
+                                                                      "https://test.example.com/x.vcf"))
+                                                      (funcall do-entry))))
+                                                 ((symbol-function 'display-buffer)
+                                                  (lambda (buffer &rest _) (setq shown buffer))))
+                                         (ecard-sync-all-entries)))
+                                      (log (ecard-sync-test--log))
+                                      (lines (split-string log "\n" t)))
+                                 (should (= (plist-get status :synced) 1))
+                                 (should (= (plist-get status :created) 1))
+                                 (should (= (plist-get status :excluded) 1))
+                                 (should (= (plist-get status :skipped) 1))
+                                 (should (= (plist-get status :errors) 1))
+                                 (should (= (plist-get status :logged) 3))
+                                 (should-not (plist-get status :aborted))
+                                 ;; A header, then one line for each heading that was not synced.
+                                 (should (= (length lines) 4))
+                                 (should (string-match-p "\\`== Sync of .*\\.org at " (nth 0 lines)))
+                                 (should (string-match-p
+                                          "Events (line [0-9]+) :: excluded :: left out on purpose by NOSYNC  Fix: remove NOSYNC"
+                                          (nth 1 lines)))
+                                 (should (string-match-p
+                                          "Loose Notes (line [0-9]+) :: not-contact :: not taken for a contact: .*EMAIL, PHONE, ADDRESS, ID, SYNCED  Fix: give it the tag CONTACT or one of these properties, or the tag NOSYNC"
+                                          (nth 2 lines)))
+                                 (should (string-match-p
+                                          "Broken One (line [0-9]+) :: ecard-carddav-http-error :: .*400.*  Fix: the server refused the card as invalid"
+                                          (nth 3 lines)))
+                                 ;; The line logged is the line of the heading.
+                                 (should (string-match "Loose Notes (line \\([0-9]+\\))" log))
+                                 (let ((line (string-to-number (match-string 1 log))))
+                                   (goto-char (point-min))
+                                   (forward-line (1- line))
+                                   (should (looking-at-p "\\* Loose Notes")))
+                                 (should (equal shown ecard-sync--error-log-buffer-name))
+                                 ;; The echo area counts each reason.
+                                 (let ((summary (ecard-sync--summary status)))
+                                   (should (string-match-p "1 failed" summary))
+                                   (should (string-match-p "1 not taken for contacts" summary))
+                                   (should (string-match-p "1 left out on purpose" summary)))))))
+
+(ert-deftest ecard-sync-test-clean-sync-logs-and-shows-nothing ()
+  "A sync that leaves nothing out writes no line and shows no buffer."
+  (ecard-sync-test--with-mock
+   (list (ecard-sync-test--card "Ada Lovelace" "uid-2" "ada@example.com"))
+   (ecard-sync-test--with-file ""
+                               (let* ((shown nil)
+                                      (noninteractive nil)
+                                      (status (cl-letf (((symbol-function 'display-buffer)
+                                                         (lambda (&rest _) (setq shown t))))
+                                                (ecard-sync-buffer))))
+                                 (should (= (plist-get status :pulled) 1))
+                                 (should (= (plist-get status :logged) 0))
+                                 (should-not shown)
+                                 (should (string-empty-p (ecard-sync-test--log)))
+                                 (should-not (string-match-p "Not synced"
+                                                             (ecard-sync--summary status)))))))
+
+(ert-deftest ecard-sync-test-error-fix-names-the-remedy ()
+  "The fix that goes with an error depends on what failed."
+  (should (string-match-p
+           "sync the entry again"
+           (ecard-sync--error-fix '(ecard-carddav-conflict-error "ETag" "u"))))
+  (should (string-match-p
+           "password"
+           (ecard-sync--error-fix '(ecard-carddav-http-error "No" 401 "u"))))
+  (should (string-match-p
+           "server failed"
+           (ecard-sync--error-fix '(ecard-carddav-http-error "No" 503 "u"))))
+  (should (string-match-p
+           "debug-on-error"
+           (ecard-sync--error-fix '(error "Something else")))))
+
+(defun ecard-sync-test--six-synced (mock)
+  "Pull the six cards of MOCK into the current buffer, so that both sides agree."
+  (let ((status (ecard-sync-buffer)))
+    (should (= (plist-get status :pulled) 6))
+    (should (= (ecard-sync-test--stored-count mock) 6))))
+
+(defmacro ecard-sync-test--with-six (&rest body)
+  "Run BODY in a file buffer that is in sync with a mock of six cards."
+  (declare (indent 0))
+  `(ecard-sync-test--with-mock
+    (list (ecard-sync-test--card "Ada Lovelace" "uid-1" "ada@example.com")
+          (ecard-sync-test--card "Bob Stone" "uid-2" "bob@example.com")
+          (ecard-sync-test--card "Cy Young" "uid-3" "cy@example.com")
+          (ecard-sync-test--card "Dee Dee" "uid-4" "dee@example.com")
+          (ecard-sync-test--card "Eve Adams" "uid-5" "eve@example.com")
+          (ecard-sync-test--card "Fay Wray" "uid-6" "fay@example.com"))
+    (ecard-sync-test--with-file ""
+                                (ecard-sync-test--six-synced mock)
+                                ,@body)))
+
+(defun ecard-sync-test--drop-card (mock uid)
+  "Remove from MOCK the card with UID, as another client would."
+  (remhash (format "/addressbooks/user/contacts/%s.vcf" uid)
+           (oref (gethash "/addressbooks/user/contacts/" (oref mock addressbooks))
+                 resources)))
+
+(ert-deftest ecard-sync-test-second-sync-counts-all-unchanged ()
+  "With nothing changed on either side, every entry counts as unchanged."
+  (ecard-sync-test--with-six
+   (let ((status (ecard-sync-buffer)))
+     (should (= (plist-get status :synced) 6))
+     (should (= (plist-get status :unchanged) 6))
+     (dolist (key '(:created :pulled :remote-changed :local-changed
+                             :deleted-here :deleted-there :errors :skipped
+                             :excluded :logged))
+       (should (= (plist-get status key) 0)))
+     (should (equal (ecard-sync--summary status)
+                    (concat "Synced 6 entries: 6 unchanged; new 0 up, 0 down;"
+                            " deleted 0 up, 0 down;"
+                            " changed 0 here, 0 on server."))))))
+
+(ert-deftest ecard-sync-test-sync-counts-each-kind-of-change ()
+  "New, deleted and changed contacts are counted, each in its direction."
+  (ecard-sync-test--with-six
+   (let ((ecard-sync-deletions t))
+     ;; Changed here: Ada gets a second address.
+     (ecard-sync-test--goto "Ada Lovelace")
+     (org-set-property "EMAIL2" "ada2@example.com")
+     ;; Changed on the server: Bob gets one there.
+     (ecard-carddav-mock-put-ecard
+      mock "/addressbooks/user/contacts/uid-2.vcf"
+      (ecard-sync-test--card "Bob Stone" "uid-2"
+                             "bob@example.com" "bob2@example.com"))
+     ;; Deleted here: Cy's entry goes.
+     (ecard-sync-test--goto "Cy Young")
+     (ecard-sync--delete-entry)
+     ;; Deleted on the server: Dee's card goes.
+     (ecard-sync-test--drop-card mock "uid-4")
+     ;; New here, and new on the server.
+     (goto-char (point-max))
+     (insert "* Gus New\n:PROPERTIES:\n:EMAIL: gus@example.com\n:END:\n")
+     (ecard-carddav-mock-put-ecard
+      mock "/addressbooks/user/contacts/uid-8.vcf"
+      (ecard-sync-test--card "Hal New" "uid-8" "hal@example.com"))
+     (let ((status (ecard-sync-buffer)))
+       (should-not (plist-get status :aborted))
+       (should (= (plist-get status :errors) 0))
+       ;; Ada, Bob, Eve, Fay and Gus; Dee's entry is gone with her card.
+       (should (= (plist-get status :synced) 5))
+       (should (= (plist-get status :unchanged) 2))
+       (should (= (plist-get status :created) 1))
+       (should (= (plist-get status :pulled) 1))
+       (should (= (plist-get status :remote-changed) 1))
+       (should (= (plist-get status :local-changed) 2))
+       (should (= (plist-get status :deleted-here) 1))
+       (should (= (plist-get status :deleted-there) 1))
+       (should (equal (ecard-sync--summary status)
+                      (concat "Synced 5 entries: 2 unchanged; new 1 up, 1 down;"
+                              " deleted 1 up, 1 down;"
+                              " changed 2 here, 1 on server."))))
+     ;; Both sides hold the same six contacts now.
+     (should (= (ecard-sync-test--stored-count mock) 6))
+     (should (= (how-many "^\\* " (point-min) (point-max)) 6))
+     (dolist (name '("Cy Young" "Dee Dee"))
+       (goto-char (point-min))
+       (should-not (re-search-forward (format "^\\* %s$" name) nil t)))
+     (ecard-sync-test--goto "Bob Stone")
+     (should (equal (org-entry-get (point) "EMAIL2") "bob2@example.com"))
+     ;; And a further sync finds nothing to do.
+     (let ((status (ecard-sync-buffer)))
+       (should (= (plist-get status :synced) 6))
+       (should (= (plist-get status :unchanged) 6))
+       (should (= (plist-get status :deleted-there) 0))
+       (should (= (plist-get status :pulled) 0))))))
+
+(ert-deftest ecard-sync-test-deletions-are-only-reported-when-off ()
+  "With `ecard-sync-deletions' nil nothing is deleted, and each case is logged."
+  (ecard-sync-test--with-six
+   (let ((ecard-sync-deletions nil))
+     (ecard-sync-test--goto "Cy Young")
+     (ecard-sync--delete-entry)
+     (ecard-sync-test--drop-card mock "uid-4")
+     (dotimes (_ 2)
+       ;; The second round shows that a card that was kept is not
+       ;; pulled in again, and an entry that was kept not sent up.
+       (when (get-buffer ecard-sync--error-log-buffer-name)
+         (kill-buffer ecard-sync--error-log-buffer-name))
+       (let ((status (ecard-sync-buffer))
+             (log (ecard-sync-test--log)))
+         (should (= (plist-get status :deleted-here) 0))
+         (should (= (plist-get status :deleted-there) 0))
+         (should (= (plist-get status :gone-kept) 1))
+         (should (= (plist-get status :undeleted) 1))
+         (should (= (plist-get status :pulled) 0))
+         (should (= (plist-get status :created) 0))
+         (should (= (plist-get status :synced) 4))
+         (should (string-match-p
+                  "Dee Dee (line [0-9]+) :: card-gone :: its card is gone from the server; the entry was kept  Fix: delete the entry, or remove its :SYNC_BASE: property"
+                  log))
+         (should (string-match-p
+                  "Cy Young :: entry-gone :: its entry is gone from this buffer; the card was kept  Fix: delete the card on the server, or run `ecard-sync-pull-new'"
+                  log))
+         (should (string-match-p "1 kept though the card is gone"
+                                 (ecard-sync--summary status)))
+         (should (string-match-p "1 cards kept though the entry is gone"
+                                 (ecard-sync--summary status)))))
+     (should (= (ecard-sync-test--stored-count mock) 5))
+     (should (= (how-many "^\\* " (point-min) (point-max)) 5)))))
+
+(ert-deftest ecard-sync-test-deletions-ask-first ()
+  "By default each deletion is asked about, and a refusal keeps the contact."
+  (ecard-sync-test--with-six
+   (ecard-sync-test--goto "Cy Young")
+   (ecard-sync--delete-entry)
+   (ecard-sync-test--drop-card mock "uid-4")
+   (should (eq ecard-sync-deletions 'ask))
+   (let (asked)
+     (cl-letf (((symbol-function 'yes-or-no-p)
+                (lambda (prompt) (push prompt asked) nil)))
+       (let ((status (ecard-sync-buffer)))
+         (should (= (plist-get status :gone-kept) 1))
+         (should (= (plist-get status :undeleted) 1))))
+     (should (= (length asked) 2))
+     (should (cl-some (lambda (p) (string-match-p "\"Dee Dee\" is gone from the server" p))
+                      asked))
+     (should (cl-some (lambda (p) (string-match-p "\"Cy Young\" is gone from this buffer" p))
+                      asked))
+     (cl-letf (((symbol-function 'yes-or-no-p) (lambda (_prompt) t)))
+       (let ((status (ecard-sync-buffer)))
+         (should (= (plist-get status :deleted-here) 1))
+         (should (= (plist-get status :deleted-there) 1)))))
+   (should (= (ecard-sync-test--stored-count mock) 4))
+   (should (= (how-many "^\\* " (point-min) (point-max)) 4))))
+
+(ert-deftest ecard-sync-test-too-many-deletions-delete-nothing ()
+  "More deletions than the limit are reported, and none is carried over."
+  (ecard-sync-test--with-six
+   (let ((ecard-sync-deletions t)
+         (ecard-sync-deletion-limit 1))
+     (dolist (name '("Ada Lovelace" "Bob Stone"))
+       (ecard-sync-test--goto name)
+       (ecard-sync--delete-entry))
+     (ecard-sync-test--drop-card mock "uid-3")
+     (ecard-sync-test--drop-card mock "uid-4")
+     (let ((status (ecard-sync-buffer))
+           (log (ecard-sync-test--log)))
+       (should (= (plist-get status :deleted-here) 0))
+       (should (= (plist-get status :deleted-there) 0))
+       (should (= (plist-get status :gone-kept) 2))
+       (should (= (plist-get status :undeleted) 2))
+       (should (= (plist-get status :logged) 4))
+       (should (string-match-p "more than `ecard-sync-deletion-limit'" log)))
+     (should (= (ecard-sync-test--stored-count mock) 4))
+     (should (= (how-many "^\\* " (point-min) (point-max)) 4)))))
+
+(ert-deftest ecard-sync-test-entry-never-synced-is-sent-up-not-deleted ()
+  "An entry without a record of a sync is new, whatever the server lacks."
+  (ecard-sync-test--with-mock nil
+                              (ecard-sync-test--with-file
+                               "* Jane Doe\n:PROPERTIES:\n:ID: uid-1\n:SYNCED: [2026-01-30 Fri 10:57]\n:END:\n"
+                               (let* ((ecard-sync-deletions t)
+                                      (status (ecard-sync-buffer)))
+                                 (should (= (plist-get status :created) 1))
+                                 (should (= (plist-get status :deleted-here) 0))
+                                 (should (= (ecard-sync-test--stored-count mock) 1))
+                                 (should (= (how-many "^\\* " (point-min) (point-max)) 1))))))
+
+(ert-deftest ecard-sync-test-single-entry-whose-card-is-gone ()
+  "`ecard-sync-entry' asks about an entry whose card is gone."
+  (ecard-sync-test--with-six
+   (ecard-sync-test--drop-card mock "uid-4")
+   (setq ecard-sync--resource-cache nil)
+   (ecard-sync-test--goto "Dee Dee")
+   (cl-letf (((symbol-function 'yes-or-no-p) (lambda (_prompt) nil)))
+     (should (equal (ecard-sync-entry) '(:remote gone :local kept))))
+   (should (= (ecard-sync-test--stored-count mock) 5))
+   (ecard-sync-test--goto "Dee Dee")
+   (cl-letf (((symbol-function 'yes-or-no-p) (lambda (_prompt) t)))
+     (should (equal (ecard-sync-entry) '(:remote gone :local deleted))))
+   (goto-char (point-min))
+   (should-not (re-search-forward "^\\* Dee Dee$" nil t))
+   (should (= (ecard-sync-test--stored-count mock) 5))))
+
+(ert-deftest ecard-sync-test-no-record-means-no-deletion-on-the-server ()
+  "Without a record of the last sync, a card with no entry is a new contact."
+  (ecard-sync-test--with-six
+   (let ((ecard-sync-deletions t)
+         (ecard-sync-state-directory nil))
+     (ecard-sync-test--goto "Cy Young")
+     (ecard-sync--delete-entry)
+     (let ((status (ecard-sync-buffer)))
+       (should (= (plist-get status :deleted-there) 0))
+       (should (= (plist-get status :pulled) 1)))
+     (should (= (ecard-sync-test--stored-count mock) 6)))))
+
+(ert-deftest ecard-sync-test-pull-reports-cards-it-leaves-out ()
+  "A card that is not added because a heading has its name is logged."
+  (ecard-sync-test--with-mock
+   (list (ecard-sync-test--card "Same Name" "uid-3" "s@example.com"))
+   (ecard-sync-test--with-file
+    "* Same Name :NOSYNC:\n:PROPERTIES:\n:ID: other-id\n:END:\n"
+    (let ((status (ecard-sync-buffer))
+          (log (ecard-sync-test--log)))
+      (should (= (plist-get status :named) 1))
+      (should (= (plist-get status :excluded) 1))
+      (should (= (plist-get status :pulled) 0))
+      (should (string-match-p
+               "Same Name :: name-taken :: the card with UID uid-3 was not added"
+               log))))))
 
 (provide 'ecard-sync-test)
 ;;; ecard-sync-test.el ends here
