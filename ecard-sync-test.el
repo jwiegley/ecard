@@ -1500,27 +1500,26 @@ The error log and the record of synced UIDs are scratch ones too."
                                  (should (= (plist-get status :excluded) 1))
                                  (should (= (plist-get status :skipped) 1))
                                  (should (= (plist-get status :errors) 1))
-                                 (should (= (plist-get status :logged) 3))
+                                 (should (= (plist-get status :logged) 2))
                                  (should-not (plist-get status :aborted))
-                                 ;; A header, then one line for each heading that was not synced.
-                                 (should (= (length lines) 9))
+                                 ;; A header, the summary, then one line for each heading
+                                 ;; that was not synced.  The heading left out on purpose
+                                 ;; is no part of the sync: it has no line and no count.
+                                 (should (= (length lines) 7))
+                                 (should-not (string-match-p "Events\\|:: excluded ::\\|left out on purpose" log))
                                  ;; Below the header, what was done and what was not synced.
                                  (should (equal (nth 1 lines)
                                                 "Synced 1 entries: 0 unchanged; new 1 up, 0 down; deleted 0 up, 0 down; changed 0 here, 0 on server."))
-                                 (should (equal (seq-subseq lines 2 6)
-                                                '("Not synced:" "  1 failed" "  1 not taken for contacts"
-                                                  "  1 left out on purpose")))
-                                 (setq lines (cons (car lines) (nthcdr 6 lines)))
+                                 (should (equal (seq-subseq lines 2 5)
+                                                '("Not synced:" "  1 failed" "  1 not taken for contacts")))
+                                 (setq lines (cons (car lines) (nthcdr 5 lines)))
                                  (should (string-match-p "\\`== Sync of .*\\.org at " (nth 0 lines)))
                                  (should (string-match-p
-                                          "Events (line [0-9]+) :: excluded :: left out on purpose by NOSYNC  Fix: remove NOSYNC"
+                                          "Loose Notes (line [0-9]+) :: not-contact :: not taken for a contact: .*EMAIL, PHONE, ADDRESS, ID, SYNCED  Fix: give it the tag CONTACT or one of these properties, or the tag NOSYNC"
                                           (nth 1 lines)))
                                  (should (string-match-p
-                                          "Loose Notes (line [0-9]+) :: not-contact :: not taken for a contact: .*EMAIL, PHONE, ADDRESS, ID, SYNCED  Fix: give it the tag CONTACT or one of these properties, or the tag NOSYNC"
-                                          (nth 2 lines)))
-                                 (should (string-match-p
                                           "Broken One (line [0-9]+) :: ecard-carddav-http-error :: .*400.*  Fix: the server refused the card as invalid"
-                                          (nth 3 lines)))
+                                          (nth 2 lines)))
                                  ;; The line logged is the line of the heading.
                                  (should (string-match "Loose Notes (line \\([0-9]+\\))" log))
                                  (let ((line (string-to-number (match-string 1 log))))
@@ -1557,6 +1556,9 @@ The error log and the record of synced UIDs are scratch ones too."
                           :errors 0 :skipped 0 :excluded 0)))
     (should (equal (ecard-sync--summary status)
                    "1408 entries: U-1396 N-0/1 D-0/0 C-7/10"))
+    ;; Headings left out on purpose are no part of the sync.
+    (should (equal (ecard-sync--summary (append '(:excluded 2) status))
+                   "1408 entries: U-1396 N-0/1 D-0/0 C-7/10"))
     (should (equal (ecard-sync--summary
                     (append '(:excluded 1 :named 3 :cards-skipped 11) status))
                    "1408 entries: U-1396 N-0/1 D-0/0 C-7/10 *errors*"))
@@ -1570,7 +1572,6 @@ The error log and the record of synced UIDs are scratch ones too."
                    (concat "Synced 1408 entries: 1396 unchanged; new 0 up, 1 down;"
                            " deleted 0 up, 0 down; changed 7 here, 10 on server.\n"
                            "Not synced:\n"
-                           "  1 left out on purpose\n"
                            "  3 cards whose name another heading has\n"
                            "  11 cards without a UID or a name, or groups\n")))))
 

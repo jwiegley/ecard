@@ -53,7 +53,8 @@
 ;;   `ecard-sync-buffer' then adds the contacts only the server has.
 ;; - A heading is a contact when it has the tag CONTACT or a value for
 ;;   EMAIL, PHONE, ADDRESS (numbered and typed forms included), ID or
-;;   SYNCED.  The tag NOSYNC leaves a heading out on purpose.
+;;   SYNCED.  The tag NOSYNC leaves a heading out on purpose: it is
+;;   no part of the sync, and is not reported.
 ;; - Every heading that is not synced gets a line in the buffer
 ;;   *ecard-sync errors*: where it is, why, and what to change.  Above
 ;;   those lines the buffer says at length what the sync did.
@@ -1461,9 +1462,10 @@ against pre-PUT data, costing idempotency."
 (defcustom ecard-sync-exclude-tag "NOSYNC"
   "Tag, or property, that keeps a heading out of the sync on purpose.
 A heading with this tag, or with a property of this name that has a
-value, is never sent to the server.  `ecard-sync-all-entries' reports
-it as excluded, apart from the headings it could not sync.  Nil
-turns the exclusion off."
+value, is never sent to the server.  It is no part of the sync:
+`ecard-sync-all-entries' passes over it without a line in the
+report, and it does not count as not synced.  Nil turns the
+exclusion off."
   :type '(choice (const :tag "No exclusion" nil)
                  (string :tag "Tag or property name"))
   :group 'ecard-sync)
@@ -2096,11 +2098,13 @@ Return the status plist that `ecard-sync-all-entries' describes."
                    ;; contact, and say why.
                    (skip (ecard-sync--skip-reason)))
                (if skip
-                   (progn
-                     (pcase (car skip)
-                       ('excluded (setq excluded (1+ excluded)))
-                       ('second-drawer (setq errors (1+ errors)))
-                       (_ (setq skipped (1+ skipped))))
+                   ;; A heading left out on purpose is no part of the
+                   ;; sync: it is counted, and nothing is logged.
+                   (if (eq (car skip) 'excluded)
+                       (setq excluded (1+ excluded))
+                     (if (eq (car skip) 'second-drawer)
+                         (setq errors (1+ errors))
+                       (setq skipped (1+ skipped)))
                      (ecard-sync--log heading line (nth 0 skip)
                                       (nth 1 skip) (nth 2 skip)))
                  (condition-case err
@@ -2144,7 +2148,8 @@ Return the status plist that `ecard-sync-all-entries' describes."
 
 (defun ecard-sync--not-synced (status)
   "Return what STATUS, the outcome of a sync, counts as not synced.
-The value is a list of strings, one for each reason that applies."
+The value is a list of strings, one for each reason that applies.
+The headings left out by `ecard-sync-exclude-tag' are not among them."
   (delq nil
         (mapcar
          (lambda (cell)
@@ -2152,7 +2157,6 @@ The value is a list of strings, one for each reason that applies."
              (and (> count 0) (format "%d %s" count (cdr cell)))))
          '((:errors . "failed")
            (:skipped . "not taken for contacts")
-           (:excluded . "left out on purpose")
            (:gone-kept . "kept though the card is gone")
            (:undeleted . "cards kept though the entry is gone")
            (:named . "cards whose name another heading has")
@@ -2239,10 +2243,11 @@ caller's iteration cursor.  Filters headings via
 
 Every heading that is not synced gets a line in `*ecard-sync errors*':
 its text and line, why it was not synced, and what to change.  That
-covers a heading left out by `ecard-sync-exclude-tag', one that is
-not taken for a contact, one whose sync failed, and one whose card
-is gone from the server and that was kept.  The buffer is shown at
-the end when it got such lines.  The loop aborts immediately on a
+covers a heading that is not taken for a contact, one whose sync
+failed, and one whose card is gone from the server and that was
+kept.  The buffer is shown at the end when it got such lines.  A
+heading left out by `ecard-sync-exclude-tag' is no part of the sync
+and gets no line.  The loop aborts immediately on a
 fatal server condition (401, 403, 5xx) instead of issuing the same
 broken request once per heading (H-SYNC-6).
 
@@ -2253,7 +2258,7 @@ Return a plist of numbers: :synced, the entries synced, of which
 :unchanged on both sides, :created on the server, :remote-changed,
 :local-changed; :deleted-here and :gone-kept for the entries whose
 card is gone; :errors, :skipped (not taken for a contact),
-:excluded, and :logged.  :aborted is nil when the walk reached the
+:excluded (left out on purpose, and not reported), and :logged.  :aborted is nil when the walk reached the
 end."
   (interactive)
   (unless (derived-mode-p 'org-mode)
