@@ -1289,5 +1289,47 @@ The lines of its group go with it; the other lines stay."
                        (set-buffer-modified-p nil)
                        (kill-buffer))))
 
+(defconst ecard-sync-test--company-card
+  (concat "BEGIN:VCARD\nVERSION:3.0\n"
+          "UID:616a1603-17e4-4ff3-9184-28b0da5ae3d5\n"
+          "FN:Arden Park Optometry\nN:;;;;\n"
+          "ORG:Arden Park Optometry\n"
+          "TEL;TYPE=pref:+19166469155\n"
+          "X-ABSHOWAS:COMPANY\nEND:VCARD")
+  "A company card as Apple Contacts writes it: N is there and blank.")
+
+(defun ecard-sync-test--n-lines (text)
+  "Return the N lines of vCard TEXT."
+  (seq-filter (lambda (line) (string-match-p "\\`N[;:]" line))
+              (split-string text "\n" t)))
+
+(ert-deftest ecard-sync-test-company-card-gets-no-personal-name ()
+  "An entry merged with a company card leaves its blank N alone.
+Radicale refuses a card with two N lines."
+  (let* ((text ecard-sync-test--company-card)
+         (server (ecard-sync--text-ecard text))
+         (local (ecard-create :fn "Arden Park Optometry"
+                              :n '("Optometry" "Arden" "Park" "" "")))
+         (merged (progn
+                   (ecard-add-property local 'tel "+19166469155")
+                   (ecard-set-property local 'org '("Arden Park Optometry"))
+                   (ecard-set-property
+                    local 'uid "616a1603-17e4-4ff3-9184-28b0da5ae3d5")
+                   (ecard-sync--merge-ecards local server)))
+         (rendered (ecard-sync--render text merged)))
+    (should-not (ecard-sync--keyed merged 'n))
+    (should (equal (ecard-sync-test--n-lines (car rendered)) '("N:;;;;")))
+    (should-not (cdr rendered))))
+
+(ert-deftest ecard-sync-test-render-fills-a-blank-single-value ()
+  "A value for a blank single-valued line replaces it, never a second line."
+  (let* ((merged (ecard-create :fn "Jane Doe" :n '("Doe" "Jane" "" "" "")))
+         (rendered (ecard-sync--render
+                    "BEGIN:VCARD\nVERSION:3.0\nFN:Jane Doe\nN:;;;;\nEND:VCARD"
+                    merged)))
+    (should (cdr rendered))
+    (should (equal (ecard-sync-test--n-lines (car rendered))
+                   '("N:Doe;Jane;;;")))))
+
 (provide 'ecard-sync-test)
 ;;; ecard-sync-test.el ends here

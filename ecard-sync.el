@@ -1105,7 +1105,8 @@ No value that either side has is lost:
   `ecard-sync--merge-value'.
 - The name is Org's: the headline is never rewritten from a vCard,
   so the server's FN stands only when LOCAL-VC has none.  The
-  server's N stands as long as it belongs to the same FN.
+  server's N stands as long as it belongs to the same FN, and a
+  blank N of the server's stays blank: that card is a company's.
 
 Only BASE lets a value go, and only a value that both sides had at
 the last sync and one of them has deleted since.
@@ -1129,10 +1130,18 @@ timestamp."
            (local-n (ecard-sync--keyed local-vc 'n))
            (server-n (ecard-sync--keyed server-vc 'n))
            (fn (car (or local-fn server-fn)))
-           (n (car (if (and local-fn
-                            (not (equal (caar local-fn) (caar server-fn))))
-                       (or local-n server-n)
-                     (or server-n local-n)))))
+           ;; A card whose N is there and blank is not a person's: a
+           ;; company, as Apple writes one.  The headline of such an
+           ;; entry is not a personal name, so none is made of it.
+           (nameless (and (null server-n)
+                          (ecard--slot-value server-vc 'n)
+                          t))
+           (n (and (not nameless)
+                   (car (if (and local-fn
+                                 (not (equal (caar local-fn)
+                                             (caar server-fn))))
+                            (or local-n server-n)
+                          (or server-n local-n))))))
       (when fn
         (ecard--set-slot-value merged 'fn (list (cdr fn))))
       (when n
@@ -1232,7 +1241,7 @@ Return nil for any other line, and for one that cannot be parsed."
 (defun ecard-sync--text-ecard (text)
   "Return an ecard that holds the mapped properties of vCard TEXT.
 Of a property that the sync takes to have one value, only the first
-is taken."
+is taken.  Blank values are left out, except that of N."
   (let ((vc (ecard)))
     (dolist (line (ecard-sync--logical-lines text))
       (let ((prop (ecard-sync--line-property line)))
@@ -1242,6 +1251,9 @@ is taken."
             (when (and (or (null current)
                            (memq slot '(email tel adr categories)))
                        (or (eq slot 'categories)
+                           ;; A blank N says that the card is not a
+                           ;; person's; see `ecard-sync--merge-ecards'.
+                           (eq slot 'n)
                            (ecard-sync--property-key slot prop)))
               (ecard--set-slot-value vc slot
                                      (append current (list prop))))))))
@@ -1319,6 +1331,15 @@ its group go with it: they describe that one value."
                            (setcdr cells (delq cell (cdr cells)))
                            (push (cons slot key) matched)
                            line)
+                          ;; A blank line of a single value takes the
+                          ;; value; a second line would break the card.
+                          ((and (null key)
+                                (not (memq slot '(email tel adr)))
+                                (cdr cells))
+                           (let ((first (cadr cells)))
+                             (setcdr cells (delq first (cdr cells)))
+                             (push slot seen)
+                             (ecard-sync--format-line (cdr first) legacy)))
                           ;; A blank line holds no value to remove.
                           ((null key) line)
                           ((memq slot '(email tel adr))
