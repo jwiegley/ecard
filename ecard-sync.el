@@ -556,10 +556,15 @@ without a value are left out."
     text))
 
 (defun ecard-sync--org-text (slot value)
-  "Return the Org property text for VALUE of SLOT."
-  (if (and (eq slot 'adr) (listp value))
-      (mapconcat #'ecard-sync--component-string value ";")
-    (ecard-sync--component-string value)))
+  "Return the Org property text for VALUE of SLOT.
+The text is one line: a line break inside a value, as in a street
+of two lines, becomes a space.  A property drawer whose value runs
+over several lines is not a drawer to Org any more."
+  (replace-regexp-in-string
+   "[ \t]*[\r\n]+[ \t]*" " "
+   (if (and (eq slot 'adr) (listp value))
+       (mapconcat #'ecard-sync--component-string value ";")
+     (ecard-sync--component-string value))))
 
 (defun ecard-sync--write-family (slot name props)
   "Make the Org properties of family NAME hold the values of PROPS.

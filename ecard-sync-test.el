@@ -1440,6 +1440,25 @@ The error log and the record of synced UIDs are scratch ones too."
                                                           (buffer-string)))
                                  (should (= (ecard-sync-test--stored-count mock) 1))))))
 
+(ert-deftest ecard-sync-test-multiline-value-stays-on-one-line ()
+  "A value with line breaks is written on one line, and the drawer stays whole."
+  (with-temp-buffer
+    (org-mode)
+    (insert "* Jane Doe\n:PROPERTIES:\n:ID: uid-1\n:END:\n")
+    (goto-char (point-min))
+    (let ((vc (ecard-create :fn "Jane Doe" :uid "uid-1")))
+      (ecard-add-property vc 'adr '("" "" "74 Brighton Street\nMA\nBelmont"
+                                    "" "" "02478" ""))
+      (ecard-sync-ecard-to-org vc)
+      (should (equal (org-entry-get nil "ADDRESS")
+                     ";;74 Brighton Street MA Belmont;;;02478;"))
+      (should (equal (org-entry-get nil "ID") "uid-1"))
+      (should-not (ecard-sync--second-drawer-p))
+      ;; The same value again changes nothing.
+      (let ((before (buffer-string)))
+        (ecard-sync-ecard-to-org vc)
+        (should (equal before (buffer-string)))))))
+
 (ert-deftest ecard-sync-test-predicate-still-replaces-the-rule ()
   "A predicate decides alone, and the reason given names it."
   (with-temp-buffer
